@@ -62,7 +62,7 @@ fastlane/screenshots/**/*.png
 fastlane/test_output
 
 # Rust / Cargo
-/target/
+target/
 **/*.rs.bk
 
 # Cargo lockfile is COMMITTED deliberately: this is effectively a binary
