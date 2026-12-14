@@ -3,6 +3,79 @@ import UniformTypeIdentifiers
 import UIKit
 internal import Combine
 
+// MARK: - Pairing classification
+
+enum PairingKind {
+    case none
+    case remote
+    case lockdown
+
+    var statusText: String {
+        switch self {
+        case .none: return "No remote pairing file"
+        case .remote: return "Remote pairing file loaded"
+        case .lockdown: return "Lockdown pairing unsupported"
+        }
+    }
+
+    var statusIcon: String {
+        switch self {
+        case .none: return "xmark.seal"
+        case .remote: return "checkmark.seal.fill"
+        case .lockdown: return "xmark.seal.fill"
+        }
+    }
+
+    var statusColor: Color {
+        switch self {
+        case .none: return .secondary
+        case .remote: return .green
+        case .lockdown: return .red
+        }
+    }
+
+    var allowsInstall: Bool { self == .remote }
+}
+
+/// Classify a pairing plist as remote (iOS 17.4+) or legacy lockdown.
+private func classifyPairingFile(at url: URL) -> PairingKind {
+    guard let data = try? Data(contentsOf: url),
+          let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)
+    else {
+        return .none
+    }
+
+    let dict: [String: Any]
+    if let d = plist as? [String: Any] {
+        dict = d
+    } else {
+        return .none
+    }
+
+    let keys = Set(dict.keys.map { $0.lowercased() })
+
+    // Legacy lockdown markers
+    let lockdownMarkers: Set<String> = [
+        "hostcertificate", "rootcertificate",
+        "hostprivatekey", "rootprivatekey",
+        "escrowbag", "wifimacaddress", "systembuid", "hostid"
+    ]
+    // Remote pairing markers (RpPairing / modern tunnel)
+    let remoteMarkers: Set<String> = [
+        "private_key", "public_key", "identifier", "alt_irk",
+        "privatekey", "publickey", "altirk"
+    ]
+
+    let hasLockdown = !lockdownMarkers.isDisjoint(with: keys)
+    let hasRemote = !remoteMarkers.isDisjoint(with: keys)
+
+    if hasRemote && !hasLockdown { return .remote }
+    if hasLockdown { return .lockdown }
+    return hasRemote ? .remote : .lockdown
+}
+
+// MARK: - Document picker
+
 private enum ActiveImporter: String, Identifiable {
     case pairing
     case ipa
@@ -12,7 +85,7 @@ private enum ActiveImporter: String, Identifiable {
     var contentTypes: [UTType] {
         switch self {
         case .pairing:
-            var types: [UTType] = [.propertyList, .xmlPropertyList, .data, .item]
+            var types: [UTType] = [.propertyList, .xmlPropertyList]
             if let pairingType = UTType(filenameExtension: "mobiledevicepairing") {
                 types.insert(pairingType, at: 0)
             }
@@ -21,9 +94,16 @@ private enum ActiveImporter: String, Identifiable {
             }
             return types
         case .ipa:
-            var types: [UTType] = [.data, .item]
+            // Strict: only real IPA types
+            var types: [UTType] = []
             if let ipaType = UTType(filenameExtension: "ipa") {
-                types.insert(ipaType, at: 0)
+                types.append(ipaType)
+            }
+            if let itunesIPA = UTType("com.apple.itunes.ipa") {
+                types.append(itunesIPA)
+            }
+            if types.isEmpty {
+                types = [.data]
             }
             return types
         }
@@ -70,6 +150,8 @@ private struct DocumentPickerRepresentable: UIViewControllerRepresentable {
     }
 }
 
+// MARK: - Main view
+
 struct ContentView: View {
     @StateObject private var vm = InstallViewModel()
     @State private var activeImporter: ActiveImporter?
@@ -115,16 +197,19 @@ struct ContentView: View {
         VStack(spacing: 20) {
             // Pairing status
             HStack {
-                Image(systemName: vm.hasPairing ? "checkmark.seal.fill" : "xmark.seal")
-                    .foregroundStyle(vm.hasPairing ? .green : .red)
-                Text(vm.hasPairing ? "Pairing file loaded" : "No pairing file")
+                Image(systemName: vm.pairingKind.statusIcon)
+                    .foregroundStyle(vm.pairingKind.statusColor)
+                Text(vm.pairingKind.statusText)
                     .font(.subheadline)
                 Spacer()
-                Button("Import…") {
+                Button {
                     vm.logEvent("Tap pairing -> presenting sheet")
                     activeImporter = .pairing
+                } label: {
+                    Image(systemName: "plus")
                 }
                 .buttonStyle(.bordered)
+                .accessibilityLabel("Import pairing file")
             }
             .padding(.horizontal)
 
@@ -195,32 +280,31 @@ struct ContentView: View {
             Spacer()
         }
         .padding(.vertical)
-        .navigationTitle("AppStoreMinus")
+        .navigationTitle("AppStore--")
     }
 }
 
+// MARK: - View model
 
 @MainActor
 final class InstallViewModel: ObservableObject {
-    @Published var hasPairing = false
+    @Published var pairingKind: PairingKind = .none
     @Published var ipaURL: URL?
     @Published var isInstalling = false
     @Published var progress: Int32 = 0
     @Published var log = "Ready.\n"
-    @Published var showPairingImporter = false
-    @Published var showIpaImporter = false
 
     private var pairingURL: URL?
 
     var canInstall: Bool {
-        hasPairing && ipaURL != nil
+        pairingKind.allowsInstall && ipaURL != nil
     }
 
     init() {
         if let url = Self.persistedPairingURL(), FileManager.default.fileExists(atPath: url.path) {
             pairingURL = url
-            hasPairing = true
-            appendLog("Loaded saved pairing file: \(url.path)")
+            pairingKind = classifyPairingFile(at: url)
+            appendLog("Loaded saved pairing file: \(url.path) → \(pairingKind.statusText)")
         } else {
             appendLog("No saved pairing file on launch.")
         }
@@ -246,8 +330,8 @@ final class InstallViewModel: ObservableObject {
                     Task { @MainActor in self?.logEvent(msg) }
                 }
                 pairingURL = dest
-                hasPairing = true
-                appendLog("Pairing file imported to: \(dest.path)")
+                pairingKind = classifyPairingFile(at: dest)
+                appendLog("Pairing file imported → \(pairingKind.statusText)")
             } catch {
                 let nsErr = error as NSError
                 appendLog("Failed to import pairing: \(nsErr.localizedDescription) (domain=\(nsErr.domain) code=\(nsErr.code))")
@@ -269,6 +353,10 @@ final class InstallViewModel: ObservableObject {
                 logEvent("IPA urls.first is nil")
                 return
             }
+            guard src.pathExtension.lowercased() == "ipa" else {
+                appendLog("Rejected non-IPA file: \(src.lastPathComponent)")
+                return
+            }
             let scoped = src.startAccessingSecurityScopedResource()
             logEvent("IPA startAccessingSecurityScopedResource -> \(scoped)")
             let exists = FileManager.default.fileExists(atPath: src.path)
@@ -286,8 +374,8 @@ final class InstallViewModel: ObservableObject {
     }
 
     func install() async {
-        guard let pairing = pairingURL, let ipa = ipaURL else {
-            logEvent("Install guard failed: pairing=\(pairingURL?.path ?? "nil"), ipa=\(ipaURL?.path ?? "nil")")
+        guard pairingKind.allowsInstall, let pairing = pairingURL, let ipa = ipaURL else {
+            logEvent("Install guard failed: kind=\(pairingKind), pairing=\(pairingURL?.path ?? "nil"), ipa=\(ipaURL?.path ?? "nil")")
             return
         }
         isInstalling = true
