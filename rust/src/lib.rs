@@ -54,6 +54,34 @@ fn pin_callback() -> Pin<Box<dyn Future<Output = String> + Send>> {
     Box::pin(async { String::new() })
 }
 
+fn get_en0_ipv4() -> Option<Ipv4Addr> {
+    unsafe {
+        let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut ifap) != 0 || ifap.is_null() {
+            return None;
+        }
+
+        let mut found: Option<Ipv4Addr> = None;
+        let mut curr = ifap;
+        while !curr.is_null() {
+            let entry = &*curr;
+            if !entry.ifa_name.is_null() && !entry.ifa_addr.is_null() {
+                let name = CStr::from_ptr(entry.ifa_name).to_bytes();
+                let addr = &*entry.ifa_addr;
+                if name == b"en0" && i32::from(addr.sa_family) == libc::AF_INET {
+                    let sin = &*(entry.ifa_addr as *const libc::sockaddr_in);
+                    found = Some(Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)));
+                    break;
+                }
+            }
+            curr = entry.ifa_next;
+        }
+
+        libc::freeifaddrs(ifap);
+        found
+    }
+}
+
 enum LoadedPairing {
     Remote(RpPairingFile),
     Lockdown(PairingFile),
@@ -237,10 +265,15 @@ async fn install_via_lockdown(
     cb: ProgressCb,
 ) -> Result<(), i32> {
     report(cb, 5, "Connecting via lockdown pairing…");
-    let candidates = [
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 62078),
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 7, 0, 1)), 62078),
-    ];
+    let mut candidates = Vec::new();
+    if let Some(en0_ip) = get_en0_ipv4() {
+        report(cb, 5, &format!("Found en0 IPv4: {en0_ip}"));
+        candidates.push(SocketAddr::new(IpAddr::V4(en0_ip), 62078));
+    } else {
+        report(cb, 5, "No en0 IPv4 address found");
+    }
+    candidates.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 62078));
+    candidates.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 7, 0, 1)), 62078));
 
     let mut connected_stream: Option<(SocketAddr, TcpStream)> = None;
     let mut failures: Vec<String> = Vec::new();
