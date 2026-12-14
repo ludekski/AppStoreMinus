@@ -77,7 +77,11 @@ async fn load_pairing_file(path: &Path, cb: ProgressCb) -> Result<LoadedPairing,
     Ok(LoadedPairing::Lockdown(lockdown))
 }
 
-async fn probe_tcp_connect(addr: SocketAddr, timeout_secs: u64, cb: ProgressCb) -> Result<TcpStream, String> {
+async fn probe_tcp_connect(
+    addr: SocketAddr,
+    timeout_secs: u64,
+    cb: ProgressCb,
+) -> Result<TcpStream, String> {
     let started = Instant::now();
     report(
         cb,
@@ -101,6 +105,7 @@ async fn probe_tcp_connect(addr: SocketAddr, timeout_secs: u64, cb: ProgressCb) 
                 e.raw_os_error()
             );
             error!("{detail}");
+            report(cb, 5, &detail);
             Err(detail)
         }
         Err(_) => {
@@ -109,6 +114,7 @@ async fn probe_tcp_connect(addr: SocketAddr, timeout_secs: u64, cb: ProgressCb) 
                 "TCP {addr} timed out after {elapsed_ms} ms (limit {timeout_secs}s)"
             );
             error!("{detail}");
+            report(cb, 5, &detail);
             Err(detail)
         }
     }
@@ -147,9 +153,7 @@ pub unsafe extern "C" fn install_encrypted_ipa(
         }
     };
 
-    let result = runtime().block_on(async {
-        install_async(&pairing, &ipa, progress_cb).await
-    });
+    let result = runtime().block_on(async { install_async(&pairing, &ipa, progress_cb).await });
 
     match result {
         Ok(()) => 0,
@@ -233,16 +237,38 @@ async fn install_via_lockdown(
     cb: ProgressCb,
 ) -> Result<(), i32> {
     report(cb, 5, "Connecting via lockdown pairing…");
-    let device_ip = IpAddr::V4(Ipv4Addr::new(10, 7, 0, 1));
-    let lockdown_addr = SocketAddr::new(device_ip, 62078);
-    let stream = probe_tcp_connect(lockdown_addr, 8, cb).await.map_err(|detail| {
-        report(cb, -1, &detail);
-        -11
-    })?;
+    let candidates = [
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 62078),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 7, 0, 1)), 62078),
+    ];
+
+    let mut connected_stream: Option<(SocketAddr, TcpStream)> = None;
+    let mut failures: Vec<String> = Vec::new();
+
+    for addr in candidates {
+        match probe_tcp_connect(addr, 4, cb).await {
+            Ok(stream) => {
+                connected_stream = Some((addr, stream));
+                break;
+            }
+            Err(detail) => {
+                failures.push(detail);
+            }
+        }
+    }
+
+    let (open_addr, stream) = match connected_stream {
+        Some(pair) => pair,
+        None => {
+            let summary = failures.join(" | ");
+            report(cb, -1, &summary);
+            return Err(-11);
+        }
+    };
 
     // Wire lockdown pairing validation + AFC & InstallationProxyClient startup
     // against `stream` and `_pairing` once verified for idevice 0.1.68.
-    let _ = stream;
+    let _ = (open_addr, stream);
     report(
         cb,
         -1,
