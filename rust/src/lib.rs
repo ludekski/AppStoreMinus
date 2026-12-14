@@ -11,6 +11,7 @@ use std::os::raw::c_char;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use idevice::remote_pairing::tunnel::connect_tls_psk_tunnel_native;
 use idevice::remote_pairing::{RemotePairingClient, RpPairingFile, RpPairingSocket};
@@ -23,6 +24,9 @@ use idevice::RsdService;
 use log::{error, info};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::time::timeout;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Progress callback type: (percent 0-100, null-terminated UTF-8 status message)
 pub type ProgressCb = Option<extern "C" fn(i32, *const c_char)>;
@@ -49,6 +53,17 @@ fn report(cb: ProgressCb, percent: i32, msg: &str) {
 
 fn pin_callback() -> Pin<Box<dyn Future<Output = String> + Send>> {
     Box::pin(async { String::new() })
+}
+
+async fn connect_with_timeout(addr: SocketAddr, label: &str) -> Result<TcpStream, String> {
+    match timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
+        Ok(Ok(stream)) => Ok(stream),
+        Ok(Err(e)) => Err(format!("{label} ({addr}) failed: {e} | {e:?}")),
+        Err(_) => Err(format!(
+            "{label} ({addr}) timed out after {}s — is LocalDevVPN active?",
+            CONNECT_TIMEOUT.as_secs()
+        )),
+    }
 }
 
 /// Install an untouched FairPlay-encrypted IPA.
@@ -105,11 +120,13 @@ async fn install_async(pairing_path: &str, ipa_path: &str, cb: ProgressCb) -> Re
     report(cb, 5, "Connecting via remote pairing…");
     let device_ip = IpAddr::V4(Ipv4Addr::new(10, 7, 0, 1));
     let rp_addr = SocketAddr::new(device_ip, 49152);
-    let stream = TcpStream::connect(rp_addr).await.map_err(|e| {
-        error!("remote pairing tcp connect: {e:?}");
-        report(cb, -1, &format!("Remote pairing TCP connect failed: {e} | {e:?}"));
-        -11
-    })?;
+    let stream = connect_with_timeout(rp_addr, "Remote pairing TCP connect")
+        .await
+        .map_err(|msg| {
+            error!("{msg}");
+            report(cb, -1, &msg);
+            -11
+        })?;
 
     let mut rp_client = RemotePairingClient::new(RpPairingSocket::new(stream), "AppStoreMinus");
     rp_client.connect(&mut pairing, pin_callback).await.map_err(|e| {
@@ -126,11 +143,11 @@ async fn install_async(pairing_path: &str, ipa_path: &str, cb: ProgressCb) -> Re
     let encryption_key = rp_client.encryption_key().to_vec();
 
     report(cb, 8, &format!("Connecting TLS-PSK tunnel on port {tunnel_port}…"));
-    let tunnel_tcp = TcpStream::connect(SocketAddr::new(device_ip, tunnel_port))
+    let tunnel_tcp = connect_with_timeout(SocketAddr::new(device_ip, tunnel_port), "Tunnel TCP connect")
         .await
-        .map_err(|e| {
-            error!("tunnel tcp connect: {e:?}");
-            report(cb, -1, &format!("Tunnel TCP connect failed: {e} | {e:?}"));
+        .map_err(|msg| {
+            error!("{msg}");
+            report(cb, -1, &msg);
             -13
         })?;
 

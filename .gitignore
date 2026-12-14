@@ -29,7 +29,7 @@ playground.xcworkspace
 # hence it is not needed unless you have added a package configuration file to your project
 # .swiftpm
 
-.build/
+build/
 
 # CocoaPods
 #
@@ -76,3 +76,6 @@ AppStoreMinusBridge/include/appstore_minus.h
 
 # macOS
 .DS_Store
+
+# agent files
+/.grok/

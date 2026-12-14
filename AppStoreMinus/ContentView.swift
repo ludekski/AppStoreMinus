@@ -82,30 +82,27 @@ private enum ActiveImporter: String, Identifiable {
 
     var id: Self { self }
 
+    private static func appendUnique(_ type: UTType?, to list: inout [UTType]) {
+        guard let type, !list.contains(type) else { return }
+        list.append(type)
+    }
+
     var contentTypes: [UTType] {
         switch self {
         case .pairing:
-            var types: [UTType] = [.propertyList, .xmlPropertyList]
-            if let pairingType = UTType(filenameExtension: "mobiledevicepairing") {
-                types.insert(pairingType, at: 0)
-            }
-            if let plistType = UTType(filenameExtension: "plist") {
-                types.insert(plistType, at: 0)
-            }
+            // Restrict to pairing/plist types; avoid .data/.item so unrelated files stay greyed out.
+            var types: [UTType] = []
+            Self.appendUnique(UTType(filenameExtension: "mobiledevicepairing"), to: &types)
+            Self.appendUnique(UTType(filenameExtension: "plist"), to: &types)
+            Self.appendUnique(.propertyList, to: &types)
+            Self.appendUnique(.xmlPropertyList, to: &types)
             return types
         case .ipa:
-            // Strict: only real IPA types
+            // Strict IPA types only; avoid .data fallback which would un-grey all files.
             var types: [UTType] = []
-            if let ipaType = UTType(filenameExtension: "ipa") {
-                types.append(ipaType)
-            }
-            if let itunesIPA = UTType("com.apple.itunes.ipa") {
-                types.append(itunesIPA)
-            }
-            if types.isEmpty {
-                types = [.data]
-            }
-            return types
+            Self.appendUnique(UTType(filenameExtension: "ipa"), to: &types)
+            Self.appendUnique(UTType("com.apple.itunes.ipa"), to: &types)
+            return types.isEmpty ? [.archive] : types
         }
     }
 }
@@ -295,6 +292,7 @@ final class InstallViewModel: ObservableObject {
     @Published var log = "Ready.\n"
 
     private var pairingURL: URL?
+    private var hasActiveIpaSecurityScope = false
 
     var canInstall: Bool {
         pairingKind.allowsInstall && ipaURL != nil
@@ -357,14 +355,19 @@ final class InstallViewModel: ObservableObject {
                 appendLog("Rejected non-IPA file: \(src.lastPathComponent)")
                 return
             }
+
+            clearSelectedIpa()
+
             let scoped = src.startAccessingSecurityScopedResource()
+            hasActiveIpaSecurityScope = scoped
             logEvent("IPA startAccessingSecurityScopedResource -> \(scoped)")
-            let exists = FileManager.default.fileExists(atPath: src.path)
-            logEvent("IPA fileExists at path -> \(exists)")
-            if !scoped && !exists {
-                appendLog("Cannot access selected IPA (scoped=false, exists=false).")
+
+            guard Self.isReadableFile(at: src) else {
+                appendLog("Selected IPA is not readable; clearing selection: \(src.lastPathComponent)")
+                clearSelectedIpa()
                 return
             }
+
             ipaURL = src
             appendLog("Selected IPA: \(src.lastPathComponent)")
         case .failure(let err):
@@ -378,6 +381,14 @@ final class InstallViewModel: ObservableObject {
             logEvent("Install guard failed: kind=\(pairingKind), pairing=\(pairingURL?.path ?? "nil"), ipa=\(ipaURL?.path ?? "nil")")
             return
         }
+
+        // Re-verify readability before starting the install
+        if !Self.isReadableFile(at: ipa) {
+            appendLog("IPA is no longer accessible (\(ipa.lastPathComponent)); clearing selection.")
+            clearSelectedIpa()
+            return
+        }
+
         isInstalling = true
         progress = 0
         appendLog("Starting install…")
@@ -411,8 +422,34 @@ final class InstallViewModel: ObservableObject {
             appendLog("Success.")
         } else {
             appendLog("Failed with code \(code).")
+            // If opening/reading the IPA failed (code -20) or the file is no longer readable, clear the stale IPA
+            if code == -20 || !Self.isReadableFile(at: ipa) {
+                appendLog("Clearing stale IPA selection: \(ipa.lastPathComponent)")
+                clearSelectedIpa()
+            }
         }
-        ipaURL?.stopAccessingSecurityScopedResource()
+    }
+
+    func clearSelectedIpa() {
+        if hasActiveIpaSecurityScope, let current = ipaURL {
+            current.stopAccessingSecurityScopedResource()
+            hasActiveIpaSecurityScope = false
+            logEvent("IPA stopAccessingSecurityScopedResource called")
+        }
+        ipaURL = nil
+    }
+
+    private static func isReadableFile(at url: URL) -> Bool {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path), fm.isReadableFile(atPath: url.path) else {
+            return false
+        }
+        // Probe opening a 1-byte handle to catch EPERM / os error 1 before handing off to Rust
+        if let handle = try? FileHandle(forReadingFrom: url) {
+            try? handle.close()
+            return true
+        }
+        return false
     }
 
     private func appendLog(_ line: String) {
