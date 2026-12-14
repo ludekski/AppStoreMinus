@@ -11,6 +11,7 @@ use std::os::raw::c_char;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use idevice::pairing_file::PairingFile;
 use idevice::remote_pairing::tunnel::connect_tls_psk_tunnel_native;
@@ -24,6 +25,7 @@ use idevice::RsdService;
 use log::{error, info};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::time::timeout;
 
 /// Progress callback type: (percent 0-100, null-terminated UTF-8 status message)
 pub type ProgressCb = Option<extern "C" fn(i32, *const c_char)>;
@@ -73,6 +75,43 @@ async fn load_pairing_file(path: &Path, cb: ProgressCb) -> Result<LoadedPairing,
     })?;
 
     Ok(LoadedPairing::Lockdown(lockdown))
+}
+
+async fn probe_tcp_connect(addr: SocketAddr, timeout_secs: u64, cb: ProgressCb) -> Result<TcpStream, String> {
+    let started = Instant::now();
+    report(
+        cb,
+        5,
+        &format!("Probing TCP {addr} (timeout {timeout_secs}s)…"),
+    );
+
+    match timeout(Duration::from_secs(timeout_secs), TcpStream::connect(addr)).await {
+        Ok(Ok(stream)) => {
+            let elapsed_ms = started.elapsed().as_millis();
+            let detail = format!("TCP {addr} open ({elapsed_ms} ms)");
+            info!("{detail}");
+            report(cb, 6, &detail);
+            Ok(stream)
+        }
+        Ok(Err(e)) => {
+            let elapsed_ms = started.elapsed().as_millis();
+            let detail = format!(
+                "TCP {addr} failed after {elapsed_ms} ms: kind={:?}, raw_os_error={:?}, msg={e}",
+                e.kind(),
+                e.raw_os_error()
+            );
+            error!("{detail}");
+            Err(detail)
+        }
+        Err(_) => {
+            let elapsed_ms = started.elapsed().as_millis();
+            let detail = format!(
+                "TCP {addr} timed out after {elapsed_ms} ms (limit {timeout_secs}s)"
+            );
+            error!("{detail}");
+            Err(detail)
+        }
+    }
 }
 
 /// Install an untouched FairPlay-encrypted IPA.
@@ -196,13 +235,8 @@ async fn install_via_lockdown(
     report(cb, 5, "Connecting via lockdown pairing…");
     let device_ip = IpAddr::V4(Ipv4Addr::new(10, 7, 0, 1));
     let lockdown_addr = SocketAddr::new(device_ip, 62078);
-    let stream = TcpStream::connect(lockdown_addr).await.map_err(|e| {
-        error!("lockdown tcp connect: {e:?}");
-        report(
-            cb,
-            -1,
-            &format!("Lockdown TCP connect failed: {e} | {e:?}"),
-        );
+    let stream = probe_tcp_connect(lockdown_addr, 8, cb).await.map_err(|detail| {
+        report(cb, -1, &detail);
         -11
     })?;
 
