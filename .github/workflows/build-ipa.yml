@@ -3,7 +3,7 @@ name: Build unsigned IPA
 on:
   push:
     workflow_dispatch:
-    branches: [main, stable, development]
+    branches: [main, stable, development, debug]
   pull_request:
   workflow_dispatch:
 

@@ -12,6 +12,7 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::OnceLock;
 
+use idevice::pairing_file::PairingFile;
 use idevice::remote_pairing::tunnel::connect_tls_psk_tunnel_native;
 use idevice::remote_pairing::{RemotePairingClient, RpPairingFile, RpPairingSocket};
 use idevice::rsd::RsdHandshake;
@@ -49,6 +50,29 @@ fn report(cb: ProgressCb, percent: i32, msg: &str) {
 
 fn pin_callback() -> Pin<Box<dyn Future<Output = String> + Send>> {
     Box::pin(async { String::new() })
+}
+
+enum LoadedPairing {
+    Remote(RpPairingFile),
+    Lockdown(PairingFile),
+}
+
+async fn load_pairing_file(path: &Path, cb: ProgressCb) -> Result<LoadedPairing, i32> {
+    if let Ok(rp) = RpPairingFile::read_from_file(path).await {
+        return Ok(LoadedPairing::Remote(rp));
+    }
+
+    let lockdown = PairingFile::read_from_file(path).map_err(|e| {
+        error!("pairing file parse failed: {e:?}");
+        report(
+            cb,
+            -1,
+            &format!("Unrecognized pairing file format: {e} | {e:?}"),
+        );
+        -10
+    })?;
+
+    Ok(LoadedPairing::Lockdown(lockdown))
 }
 
 /// Install an untouched FairPlay-encrypted IPA.
@@ -94,101 +118,18 @@ pub unsafe extern "C" fn install_encrypted_ipa(
     }
 }
 
-async fn install_async(pairing_path: &str, ipa_path: &str, cb: ProgressCb) -> Result<(), i32> {
-    report(cb, 0, "Reading remote pairing file…");
-    let mut pairing = RpPairingFile::read_from_file(Path::new(pairing_path)).await.map_err(|e| {
-        error!("remote pairing file: {e:?}");
-        report(cb, -1, &format!("Failed to read remote pairing file: {e} | {e:?}"));
-        -10
-    })?;
-
-    report(cb, 5, "Connecting via remote pairing…");
-    let device_ip = IpAddr::V4(Ipv4Addr::new(10, 7, 0, 1));
-    let rp_addr = SocketAddr::new(device_ip, 49152);
-    let stream = TcpStream::connect(rp_addr).await.map_err(|e| {
-        error!("remote pairing tcp connect: {e:?}");
-        report(cb, -1, &format!("Remote pairing TCP connect failed: {e} | {e:?}"));
-        -11
-    })?;
-
-    let mut rp_client = RemotePairingClient::new(RpPairingSocket::new(stream), "AppStoreMinus");
-    rp_client.connect(&mut pairing, pin_callback).await.map_err(|e| {
-        error!("remote pairing connect: {e:?}");
-        report(cb, -1, &format!("Remote pairing session failed: {e} | {e:?}"));
-        -12
-    })?;
-
-    let tunnel_port = rp_client.create_tcp_listener().await.map_err(|e| {
-        error!("create_tcp_listener: {e:?}");
-        report(cb, -1, &format!("create_tcp_listener failed: {e} | {e:?}"));
-        -12
-    })?;
-    let encryption_key = rp_client.encryption_key().to_vec();
-
-    report(cb, 8, &format!("Connecting TLS-PSK tunnel on port {tunnel_port}…"));
-    let tunnel_tcp = TcpStream::connect(SocketAddr::new(device_ip, tunnel_port))
-        .await
-        .map_err(|e| {
-            error!("tunnel tcp connect: {e:?}");
-            report(cb, -1, &format!("Tunnel TCP connect failed: {e} | {e:?}"));
-            -13
-        })?;
-
-    let tunnel = connect_tls_psk_tunnel_native(tunnel_tcp, &encryption_key)
-        .await
-        .map_err(|e| {
-            error!("tls psk tunnel: {e:?}");
-            report(cb, -1, &format!("TLS-PSK tunnel handshake failed: {e} | {e:?}"));
-            -13
-        })?;
-
-    let rsd_port = tunnel.info.server_rsd_port;
-    let our_ip: IpAddr = tunnel.info.client_address.parse().map_err(|e| {
-        error!("parse client_address: {e:?}");
-        report(cb, -1, &format!("Invalid tunnel client IP: {e}"));
-        -13
-    })?;
-    let their_ip: IpAddr = tunnel.info.server_address.parse().map_err(|e| {
-        error!("parse server_address: {e:?}");
-        report(cb, -1, &format!("Invalid tunnel server IP: {e}"));
-        -13
-    })?;
-    let mtu = tunnel.info.mtu as usize;
-    let inner = tunnel.into_inner();
-
-    let mut adapter = Adapter::new(Box::new(inner), our_ip, their_ip);
-    adapter.set_mss(mtu.saturating_sub(60));
-    let mut adapter_handle = adapter.to_async_handle();
-
-    let rsd_stream = adapter_handle.connect(rsd_port).await.map_err(|e| {
-        error!("adapter connect rsd_port {rsd_port}: {e:?}");
-        report(cb, -1, &format!("Tunnel RSD port {rsd_port} connect failed: {e} | {e:?}"));
-        -13
-    })?;
-
-    report(cb, 10, "Starting RSD handshake…");
-    let mut rsd = RsdHandshake::new(rsd_stream).await.map_err(|e| {
-        error!("rsd handshake: {e:?}");
-        report(cb, -1, &format!("RSD handshake failed: {e} | {e:?}"));
-        -13
-    })?;
-
-    let mut afc = AfcClient::connect_rsd(&mut adapter_handle, &mut rsd)
-        .await
-        .map_err(|e| {
-            error!("afc connect_rsd: {e:?}");
-            report(cb, -1, &format!("Failed to connect AFC over RSD: {e} | {e:?}"));
-            -14
-        })?;
-
-    // Ensure PublicStaging exists
+async fn stream_ipa_and_install_afc(
+    afc: &mut AfcClient,
+    mut inst: InstallationProxyClient,
+    ipa_path: &str,
+    cb: ProgressCb,
+) -> Result<(), i32> {
     report(cb, 15, "Preparing PublicStaging…");
-    let _ = afc.mk_dir("PublicStaging").await; // ignore if already exists
+    let _ = afc.mk_dir("PublicStaging").await;
 
     let remote_path = "PublicStaging/temp_restore.ipa";
     report(cb, 20, "Uploading IPA…");
 
-    // Stream the IPA
     let mut local = tokio::fs::File::open(ipa_path).await.map_err(|e| {
         report(cb, -1, &format!("Cannot open IPA: {e}"));
         -20
@@ -204,7 +145,7 @@ async fn install_async(pairing_path: &str, ipa_path: &str, cb: ProgressCb) -> Re
             -22
         })?;
 
-    let mut buf = vec![0u8; 64 * 1024]; // matches idevice MAX_TRANSFER
+    let mut buf = vec![0u8; 64 * 1024];
     let mut written: u64 = 0;
     loop {
         let n = local.read(&mut buf).await.map_err(|e| {
@@ -219,23 +160,20 @@ async fn install_async(pairing_path: &str, ipa_path: &str, cb: ProgressCb) -> Re
             -24
         })?;
         written += n as u64;
-        let pct = 20 + ((written as f64 / total) * 50.0) as i32; // 20-70 %
-        report(cb, pct.min(70), &format!("Uploaded {} / {} bytes", written, total as u64));
+        let pct = 20 + ((written as f64 / total) * 50.0) as i32;
+        report(
+            cb,
+            pct.min(70),
+            &format!("Uploaded {} / {} bytes", written, total as u64),
+        );
     }
-    // Close the remote file so we can use `afc` again later
     drop(remote);
 
-    report(cb, 75, "Connecting installation_proxy over RSD…");
-    let mut inst = InstallationProxyClient::connect_rsd(&mut adapter_handle, &mut rsd)
-        .await
-        .map_err(|e| {
-            error!("instproxy connect_rsd: {e:?}");
-            report(cb, -1, &format!("Failed to connect installation_proxy over RSD: {e} | {e:?}"));
-            -32
-        })?;
-
-    report(cb, 80, "Calling Install (PackagePath = PublicStaging/temp_restore.ipa)…");
-    // No custom options – let installd handle FairPlay / sinf verification
+    report(
+        cb,
+        80,
+        "Calling Install (PackagePath = PublicStaging/temp_restore.ipa)…",
+    );
     inst.install(remote_path, None).await.map_err(|e| {
         error!("install: {e}");
         report(cb, -1, &format!("Installation failed: {e}"));
@@ -248,4 +186,162 @@ async fn install_async(pairing_path: &str, ipa_path: &str, cb: ProgressCb) -> Re
     report(cb, 100, "Install finished successfully");
     info!("IPA installed successfully");
     Ok(())
+}
+
+async fn install_via_lockdown(
+    _pairing: PairingFile,
+    _ipa_path: &str,
+    cb: ProgressCb,
+) -> Result<(), i32> {
+    report(cb, 5, "Connecting via lockdown pairing…");
+    let device_ip = IpAddr::V4(Ipv4Addr::new(10, 7, 0, 1));
+    let lockdown_addr = SocketAddr::new(device_ip, 62078);
+    let stream = TcpStream::connect(lockdown_addr).await.map_err(|e| {
+        error!("lockdown tcp connect: {e:?}");
+        report(
+            cb,
+            -1,
+            &format!("Lockdown TCP connect failed: {e} | {e:?}"),
+        );
+        -11
+    })?;
+
+    // Wire lockdown pairing validation + AFC & InstallationProxyClient startup
+    // against `stream` and `_pairing` once verified for idevice 0.1.68.
+    let _ = stream;
+    report(
+        cb,
+        -1,
+        "Lockdown pairing file detected, but lockdown session/service wiring is pending verification",
+    );
+    Err(-12)
+}
+
+async fn install_async(pairing_path: &str, ipa_path: &str, cb: ProgressCb) -> Result<(), i32> {
+    report(cb, 0, "Reading pairing file…");
+    let loaded = load_pairing_file(Path::new(pairing_path), cb).await?;
+
+    match loaded {
+        LoadedPairing::Lockdown(pairing) => install_via_lockdown(pairing, ipa_path, cb).await,
+        LoadedPairing::Remote(mut pairing) => {
+            report(cb, 5, "Connecting via remote pairing…");
+            let device_ip = IpAddr::V4(Ipv4Addr::new(10, 7, 0, 1));
+            let rp_addr = SocketAddr::new(device_ip, 49152);
+            let stream = TcpStream::connect(rp_addr).await.map_err(|e| {
+                error!("remote pairing tcp connect: {e:?}");
+                report(
+                    cb,
+                    -1,
+                    &format!("Remote pairing TCP connect failed: {e} | {e:?}"),
+                );
+                -11
+            })?;
+
+            let mut rp_client =
+                RemotePairingClient::new(RpPairingSocket::new(stream), "AppStoreMinus");
+            rp_client.connect(&mut pairing, pin_callback).await.map_err(|e| {
+                error!("remote pairing connect: {e:?}");
+                report(
+                    cb,
+                    -1,
+                    &format!("Remote pairing session failed: {e} | {e:?}"),
+                );
+                -12
+            })?;
+
+            let tunnel_port = rp_client.create_tcp_listener().await.map_err(|e| {
+                error!("create_tcp_listener: {e:?}");
+                report(cb, -1, &format!("create_tcp_listener failed: {e} | {e:?}"));
+                -12
+            })?;
+            let encryption_key = rp_client.encryption_key().to_vec();
+
+            report(
+                cb,
+                8,
+                &format!("Connecting TLS-PSK tunnel on port {tunnel_port}…"),
+            );
+            let tunnel_tcp = TcpStream::connect(SocketAddr::new(device_ip, tunnel_port))
+                .await
+                .map_err(|e| {
+                    error!("tunnel tcp connect: {e:?}");
+                    report(cb, -1, &format!("Tunnel TCP connect failed: {e} | {e:?}"));
+                    -13
+                })?;
+
+            let tunnel = connect_tls_psk_tunnel_native(tunnel_tcp, &encryption_key)
+                .await
+                .map_err(|e| {
+                    error!("tls psk tunnel: {e:?}");
+                    report(
+                        cb,
+                        -1,
+                        &format!("TLS-PSK tunnel handshake failed: {e} | {e:?}"),
+                    );
+                    -13
+                })?;
+
+            let rsd_port = tunnel.info.server_rsd_port;
+            let our_ip: IpAddr = tunnel.info.client_address.parse().map_err(|e| {
+                error!("parse client_address: {e:?}");
+                report(cb, -1, &format!("Invalid tunnel client IP: {e}"));
+                -13
+            })?;
+            let their_ip: IpAddr = tunnel.info.server_address.parse().map_err(|e| {
+                error!("parse server_address: {e:?}");
+                report(cb, -1, &format!("Invalid tunnel server IP: {e}"));
+                -13
+            })?;
+            let mtu = tunnel.info.mtu as usize;
+            let inner = tunnel.into_inner();
+
+            let mut adapter = Adapter::new(Box::new(inner), our_ip, their_ip);
+            adapter.set_mss(mtu.saturating_sub(60));
+            let mut adapter_handle = adapter.to_async_handle();
+
+            let rsd_stream = adapter_handle.connect(rsd_port).await.map_err(|e| {
+                error!("adapter connect rsd_port {rsd_port}: {e:?}");
+                report(
+                    cb,
+                    -1,
+                    &format!("Tunnel RSD port {rsd_port} connect failed: {e} | {e:?}"),
+                );
+                -13
+            })?;
+
+            report(cb, 10, "Starting RSD handshake…");
+            let mut rsd = RsdHandshake::new(rsd_stream).await.map_err(|e| {
+                error!("rsd handshake: {e:?}");
+                report(cb, -1, &format!("RSD handshake failed: {e} | {e:?}"));
+                -13
+            })?;
+
+            let mut afc = AfcClient::connect_rsd(&mut adapter_handle, &mut rsd)
+                .await
+                .map_err(|e| {
+                    error!("afc connect_rsd: {e:?}");
+                    report(
+                        cb,
+                        -1,
+                        &format!("Failed to connect AFC over RSD: {e} | {e:?}"),
+                    );
+                    -14
+                })?;
+
+            report(cb, 75, "Connecting installation_proxy over RSD…");
+            let inst = InstallationProxyClient::connect_rsd(&mut adapter_handle, &mut rsd)
+                .await
+                .map_err(|e| {
+                    error!("instproxy connect_rsd: {e:?}");
+                    report(
+                        cb,
+                        -1,
+                        &format!("Failed to connect installation_proxy over RSD: {e} | {e:?}"),
+                    );
+                    -32
+                })?;
+
+            stream_ipa_and_install_afc(&mut afc, inst, ipa_path, cb).await
+        }
+    }
 }
