@@ -351,6 +351,7 @@ private extension Data {
 
 private struct IPAPreviewCard: View {
     let metadata: IPAMetadata
+    let installedVersionText: String?
 
     var body: some View {
         HStack(spacing: 12) {
@@ -390,6 +391,13 @@ private struct IPAPreviewCard: View {
                 .font(.caption2)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
+
+                if let installedVersionText {
+                    Text("Installed on device: \(installedVersionText)")
+                        .font(.caption2)
+                        .foregroundStyle(.blue)
+                        .lineLimit(1)
+                }
             }
 
             Spacer(minLength: 0)
@@ -398,6 +406,67 @@ private struct IPAPreviewCard: View {
         .background(Color(.secondarySystemBackground))
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
+}
+
+// MARK: - Install Action & Version Comparison
+
+enum InstallAction: Equatable {
+    case install
+    case update
+    case downgrade
+    case reinstall
+
+    var buttonTitle: String {
+        switch self {
+        case .install: return "Install IPA"
+        case .update: return "Update"
+        case .downgrade: return "Downgrade"
+        case .reinstall: return "Reinstall"
+        }
+    }
+
+    var systemImage: String? {
+        switch self {
+        case .install: return nil
+        case .update: return "arrow.up.circle.fill"
+        case .downgrade: return "arrow.down.circle.fill"
+        case .reinstall: return "arrow.clockwise.circle.fill"
+        }
+    }
+}
+
+private func compareDottedVersions(_ lhs: String, _ rhs: String) -> ComparisonResult {
+    let lParts = lhs.split(separator: ".").map { Int($0) ?? 0 }
+    let rParts = rhs.split(separator: ".").map { Int($0) ?? 0 }
+    let count = max(lParts.count, rParts.count)
+
+    for i in 0..<count {
+        let lVal = i < lParts.count ? lParts[i] : 0
+        let rVal = i < rParts.count ? rParts[i] : 0
+        if lVal < rVal { return .orderedAscending }
+        if lVal > rVal { return .orderedDescending }
+    }
+    return .orderedSame
+}
+
+private func resolveInstallAction(
+    ipaVersion: String,
+    ipaBuild: String,
+    installed: InstalledAppStatus?
+) -> InstallAction {
+    guard let installed, installed.installed else { return .install }
+
+    let verCmp = compareDottedVersions(ipaVersion, installed.short_version)
+    if verCmp == .orderedDescending { return .update }
+    if verCmp == .orderedAscending { return .downgrade }
+
+    if !ipaBuild.isEmpty && !installed.build_version.isEmpty {
+        let buildCmp = compareDottedVersions(ipaBuild, installed.build_version)
+        if buildCmp == .orderedDescending { return .update }
+        if buildCmp == .orderedAscending { return .downgrade }
+    }
+
+    return .reinstall
 }
 
 // MARK: - Pairing classification
@@ -644,28 +713,39 @@ struct ContentView: View {
                 }
                 .padding(.horizontal)
             } else if let metadata = vm.ipaMetadata {
-                IPAPreviewCard(metadata: metadata)
-                    .padding(.horizontal)
+                IPAPreviewCard(
+                    metadata: metadata,
+                    installedVersionText: vm.installedVersionSummary
+                )
+                .padding(.horizontal)
             }
 
-            // Install button
+            // Install / Update / Downgrade / Reinstall button
             Button {
                 Task { await vm.install() }
             } label: {
-                if vm.isInstalling {
-                    ProgressView()
-                        .frame(maxWidth: .infinity)
+                if vm.isInstalling || vm.isCheckingInstalled {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        if vm.isCheckingInstalled {
+                            Text("Checking installed version…")
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
                 } else if vm.isInstalled {
                     Label("Installed", systemImage: "checkmark.circle.fill")
                         .frame(maxWidth: .infinity)
+                } else if let icon = vm.installAction.systemImage {
+                    Label(vm.installAction.buttonTitle, systemImage: icon)
+                        .frame(maxWidth: .infinity)
                 } else {
-                    Text("Install IPA")
+                    Text(vm.installAction.buttonTitle)
                         .frame(maxWidth: .infinity)
                 }
             }
             .buttonStyle(.borderedProminent)
             .tint(vm.isInstalled ? .green : .accentColor)
-            .disabled(!vm.canInstall || vm.isInstalling || vm.isInstalled)
+            .disabled(!vm.canInstall || vm.isInstalling || vm.isCheckingInstalled || vm.isInstalled)
             .padding(.horizontal)
 
             // Progress
@@ -704,8 +784,11 @@ final class InstallViewModel: ObservableObject {
     @Published var ipaURL: URL?
     @Published var ipaMetadata: IPAMetadata?
     @Published var isParsingIpa = false
+    @Published var isCheckingInstalled = false
     @Published var isInstalling = false
     @Published var isInstalled = false
+    @Published var installAction: InstallAction = .install
+    @Published var installedStatus: InstalledAppStatus?
     @Published var progress: Int32 = 0
     @Published var log = "Ready.\n"
 
@@ -714,6 +797,16 @@ final class InstallViewModel: ObservableObject {
 
     var canInstall: Bool {
         pairingKind.allowsInstall && ipaURL != nil && !isInstalled
+    }
+
+    var installedVersionSummary: String? {
+        guard let status = installedStatus, status.installed, !status.short_version.isEmpty else {
+            return nil
+        }
+        if status.build_version.isEmpty || status.build_version == status.short_version {
+            return "v\(status.short_version)"
+        }
+        return "v\(status.short_version) (\(status.build_version))"
     }
 
     init() {
@@ -748,6 +841,10 @@ final class InstallViewModel: ObservableObject {
                 pairingURL = dest
                 pairingKind = classifyPairingFile(at: dest)
                 appendLog("Pairing file imported → \(pairingKind.statusText)")
+
+                if let metadata = ipaMetadata {
+                    checkInstalledStatusIfPossible(for: metadata)
+                }
             } catch {
                 let nsErr = error as NSError
                 appendLog("Failed to import pairing: \(nsErr.localizedDescription) (domain=\(nsErr.domain) code=\(nsErr.code))")
@@ -775,7 +872,6 @@ final class InstallViewModel: ObservableObject {
             }
 
             clearSelectedIpa()
-            isInstalled = false
 
             let scoped = src.startAccessingSecurityScopedResource()
             hasActiveIpaSecurityScope = scoped
@@ -799,6 +895,8 @@ final class InstallViewModel: ObservableObject {
     private func parseSelectedIpa(at url: URL, alreadyScoped: Bool) {
         isParsingIpa = true
         ipaMetadata = nil
+        installedStatus = nil
+        installAction = .install
 
         Task {
             do {
@@ -810,10 +908,57 @@ final class InstallViewModel: ObservableObject {
                 self.ipaMetadata = parsed
                 self.isParsingIpa = false
                 self.appendLog("Parsed IPA: \(parsed.appName) (\(parsed.bundleIdentifier)) v\(parsed.formattedVersion) • \(parsed.formattedMinOS)")
+                self.checkInstalledStatusIfPossible(for: parsed)
             } catch {
                 guard self.ipaURL == url else { return }
                 self.isParsingIpa = false
                 self.appendLog("Could not parse IPA metadata: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func checkInstalledStatusIfPossible(for metadata: IPAMetadata) {
+        installedStatus = nil
+        installAction = .install
+
+        guard pairingKind.allowsInstall,
+              let pairingPath = pairingURL?.path,
+              !metadata.bundleIdentifier.isEmpty,
+              metadata.bundleIdentifier != "Unknown"
+        else {
+            return
+        }
+
+        let targetURL = ipaURL
+        let bundleId = metadata.bundleIdentifier
+        isCheckingInstalled = true
+
+        Task {
+            let status = await Task.detached(priority: .userInitiated) {
+                RustBridge.checkInstalledApp(pairingPath: pairingPath, bundleId: bundleId)
+            }.value
+
+            guard self.ipaURL == targetURL else { return }
+            self.isCheckingInstalled = false
+
+            guard let status else {
+                self.appendLog("Could not query device (tunnel inactive or unreachable); defaulting to Install IPA.")
+                self.installAction = .install
+                return
+            }
+
+            self.installedStatus = status
+            let action = resolveInstallAction(
+                ipaVersion: metadata.version,
+                ipaBuild: metadata.buildNumber,
+                installed: status
+            )
+            self.installAction = action
+
+            if status.installed {
+                self.appendLog("App already installed (v\(status.short_version) (\(status.build_version))) → Action: \(action.buttonTitle)")
+            } else {
+                self.appendLog("App not installed on device → Action: \(action.buttonTitle)")
             }
         }
     }
@@ -834,7 +979,7 @@ final class InstallViewModel: ObservableObject {
         isInstalling = true
         isInstalled = false
         progress = 0
-        appendLog("Starting install…")
+        appendLog("Starting \(installAction.buttonTitle.lowercased())…")
 
         let pairingPath = pairing.path
         let ipaPath = ipa.path
@@ -882,7 +1027,10 @@ final class InstallViewModel: ObservableObject {
         }
         ipaURL = nil
         ipaMetadata = nil
+        installedStatus = nil
+        installAction = .install
         isParsingIpa = false
+        isCheckingInstalled = false
         isInstalled = false
     }
 
