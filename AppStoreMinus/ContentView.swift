@@ -1,7 +1,404 @@
 import SwiftUI
 import UniformTypeIdentifiers
 import UIKit
+import zlib
 internal import Combine
+
+// MARK: - IPA Metadata & Parser
+
+struct IPAMetadata: @unchecked Sendable {
+    let appName: String
+    let bundleIdentifier: String
+    let version: String
+    let buildNumber: String
+    let minimumOSVersion: String
+    let executableName: String?
+    let compatibility: String
+    let fileSizeBytes: Int64
+    let icon: UIImage?
+
+    var formattedFileSize: String {
+        ByteCountFormatter.string(fromByteCount: fileSizeBytes, countStyle: .file)
+    }
+
+    var formattedVersion: String {
+        if buildNumber.isEmpty || buildNumber == version {
+            return version
+        }
+        return "\(version) (\(buildNumber))"
+    }
+
+    var formattedMinOS: String {
+        minimumOSVersion.isEmpty ? "Unknown" : "iOS \(minimumOSVersion)+"
+    }
+}
+
+enum IPAParserError: LocalizedError {
+    case unreadableFile
+    case invalidZip
+    case infoPlistNotFound
+    case invalidPlist
+
+    var errorDescription: String? {
+        switch self {
+        case .unreadableFile: return "Could not read the selected .ipa file."
+        case .invalidZip: return "File is not a valid ZIP/.ipa archive."
+        case .infoPlistNotFound: return "Payload/*.app/Info.plist was not found in the .ipa."
+        case .invalidPlist: return "Failed to parse Info.plist."
+        }
+    }
+}
+
+enum IPAParser {
+    nonisolated static func parse(ipaURL: URL, alreadyScoped: Bool = false) throws -> IPAMetadata {
+        let didStartAccess = alreadyScoped ? false : ipaURL.startAccessingSecurityScopedResource()
+        defer {
+            if didStartAccess {
+                ipaURL.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        let fileSize: Int64 = {
+            let values = try? ipaURL.resourceValues(forKeys: [.fileSizeKey])
+            return Int64(values?.fileSize ?? 0)
+        }()
+
+        let archiveData: Data
+        do {
+            archiveData = try Data(contentsOf: ipaURL, options: [.mappedIfSafe])
+        } catch {
+            throw IPAParserError.unreadableFile
+        }
+
+        let entries = try ZipReader.listEntries(in: archiveData)
+
+        // Find Payload/<Something>.app/Info.plist
+        guard let infoEntry = entries.first(where: { entry in
+            let parts = entry.path.split(separator: "/")
+            return parts.count == 3 &&
+                   parts[0] == "Payload" &&
+                   parts[1].hasSuffix(".app") &&
+                   parts[2] == "Info.plist"
+        }) else {
+            throw IPAParserError.infoPlistNotFound
+        }
+
+        let appPrefix: String = {
+            let parts = infoEntry.path.split(separator: "/")
+            return "\(parts[0])/\(parts[1])/"
+        }()
+
+        let plistData = try ZipReader.extract(entry: infoEntry, from: archiveData)
+        guard let plist = try PropertyListSerialization.propertyList(
+            from: plistData,
+            options: [],
+            format: nil
+        ) as? [String: Any] else {
+            throw IPAParserError.invalidPlist
+        }
+
+        let executableName = plist["CFBundleExecutable"] as? String
+        let rawDisplayName = (plist["CFBundleDisplayName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawBundleName = (plist["CFBundleName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let appName = [rawDisplayName, rawBundleName, executableName]
+            .compactMap { $0 }
+            .first(where: { !$0.isEmpty }) ?? ipaURL.deletingPathExtension().lastPathComponent
+
+        let bundleIdentifier = plist["CFBundleIdentifier"] as? String ?? "Unknown"
+        let version = plist["CFBundleShortVersionString"] as? String ?? ""
+        let buildNumber = plist["CFBundleVersion"] as? String ?? ""
+        let minimumOSVersion = plist["MinimumOSVersion"] as? String ?? ""
+        let compatibility = formatCompatibility(deviceFamilies: plist["UIDeviceFamily"] as? [Int])
+
+        let icon = extractIcon(
+            from: plist,
+            appPrefix: appPrefix,
+            entries: entries,
+            archiveData: archiveData
+        )
+
+        return IPAMetadata(
+            appName: appName,
+            bundleIdentifier: bundleIdentifier,
+            version: version.isEmpty ? "—" : version,
+            buildNumber: buildNumber,
+            minimumOSVersion: minimumOSVersion,
+            executableName: executableName,
+            compatibility: compatibility,
+            fileSizeBytes: fileSize,
+            icon: icon
+        )
+    }
+
+    nonisolated private static func formatCompatibility(deviceFamilies: [Int]?) -> String {
+        let set = Set(deviceFamilies ?? [])
+        if set.contains(1) && set.contains(2) {
+            return "iPhone & iPad"
+        } else if set.contains(2) {
+            return "iPad"
+        } else if set.contains(1) {
+            return "iPhone"
+        }
+        return "iOS"
+    }
+
+    nonisolated private static func extractIcon(
+        from plist: [String: Any],
+        appPrefix: String,
+        entries: [ZipReader.Entry],
+        archiveData: Data
+    ) -> UIImage? {
+        var candidatePrefixes: [String] = []
+
+        for iconKey in ["CFBundleIcons", "CFBundleIcons~ipad"] {
+            if let iconsDict = plist[iconKey] as? [String: Any],
+               let primaryIcon = iconsDict["CFBundlePrimaryIcon"] as? [String: Any],
+               let files = primaryIcon["CFBundleIconFiles"] as? [String] {
+                candidatePrefixes.append(contentsOf: files)
+            }
+        }
+
+        if let legacyIcon = plist["CFBundleIconFile"] as? String {
+            candidatePrefixes.append(legacyIcon)
+        }
+
+        let appEntries = entries.filter { $0.path.hasPrefix(appPrefix) }
+        var matchedEntries: [ZipReader.Entry] = []
+
+        for prefix in candidatePrefixes {
+            let cleanPrefix = prefix.replacingOccurrences(of: ".png", with: "")
+            let matches = appEntries.filter { entry in
+                let fileName = String(entry.path.dropFirst(appPrefix.count))
+                return fileName == cleanPrefix ||
+                       fileName == "\(cleanPrefix).png" ||
+                       fileName.hasPrefix("\(cleanPrefix)@") ||
+                       fileName.hasPrefix("\(cleanPrefix)-")
+            }
+            matchedEntries.append(contentsOf: matches)
+        }
+
+        let sortedCandidates = matchedEntries.sorted { lhs, rhs in
+            scaleScore(for: lhs.path) > scaleScore(for: rhs.path)
+        }
+
+        for candidate in sortedCandidates {
+            if let data = try? ZipReader.extract(entry: candidate, from: archiveData),
+               let image = UIImage(data: data) {
+                return image
+            }
+        }
+
+        return nil
+    }
+
+    nonisolated private static func scaleScore(for path: String) -> Int {
+        if path.contains("@3x") { return 300 }
+        if path.contains("@2x") { return 200 }
+        if path.contains("60x60") || path.contains("76x76") || path.contains("83.5x83.5") { return 150 }
+        return 100
+    }
+}
+
+private enum ZipReader {
+    struct Entry {
+        let path: String
+        let compressionMethod: UInt16
+        let compressedSize: UInt32
+        let uncompressedSize: UInt32
+        let localHeaderOffset: UInt32
+    }
+
+    nonisolated static func listEntries(in data: Data) throws -> [Entry] {
+        let eocdSig: UInt32 = 0x06054b50
+        let minSearchStart = max(0, data.count - 65557)
+        var eocdOffset: Int? = nil
+
+        if data.count >= 22 {
+            var idx = data.count - 22
+            while idx >= minSearchStart {
+                if data.readUInt32LE(at: idx) == eocdSig {
+                    eocdOffset = idx
+                    break
+                }
+                idx -= 1
+            }
+        }
+
+        guard let eocd = eocdOffset else {
+            throw IPAParserError.invalidZip
+        }
+
+        let entryCount = Int(data.readUInt16LE(at: eocd + 10))
+        let centralDirOffset = Int(data.readUInt32LE(at: eocd + 16))
+
+        var entries: [Entry] = []
+        entries.reserveCapacity(entryCount)
+
+        var cursor = centralDirOffset
+        let cdSig: UInt32 = 0x02014b50
+
+        for _ in 0..<entryCount {
+            guard cursor + 46 <= data.count, data.readUInt32LE(at: cursor) == cdSig else {
+                throw IPAParserError.invalidZip
+            }
+            let method = data.readUInt16LE(at: cursor + 10)
+            let compSize = data.readUInt32LE(at: cursor + 20)
+            let uncompSize = data.readUInt32LE(at: cursor + 24)
+            let nameLen = Int(data.readUInt16LE(at: cursor + 28))
+            let extraLen = Int(data.readUInt16LE(at: cursor + 30))
+            let commentLen = Int(data.readUInt16LE(at: cursor + 32))
+            let localOffset = data.readUInt32LE(at: cursor + 42)
+
+            let nameStart = cursor + 46
+            let nameEnd = nameStart + nameLen
+            guard nameEnd <= data.count else { throw IPAParserError.invalidZip }
+
+            let nameData = data.subdata(in: nameStart..<nameEnd)
+            let path = String(data: nameData, encoding: .utf8) ?? String(decoding: nameData, as: UTF8.self)
+
+            entries.append(Entry(
+                path: path,
+                compressionMethod: method,
+                compressedSize: compSize,
+                uncompressedSize: uncompSize,
+                localHeaderOffset: localOffset
+            ))
+
+            cursor = nameEnd + extraLen + commentLen
+        }
+
+        return entries
+    }
+
+    nonisolated static func extract(entry: Entry, from data: Data) throws -> Data {
+        let lhOffset = Int(entry.localHeaderOffset)
+        let lhSig: UInt32 = 0x04034b50
+        guard lhOffset + 30 <= data.count, data.readUInt32LE(at: lhOffset) == lhSig else {
+            throw IPAParserError.invalidZip
+        }
+
+        let nameLen = Int(data.readUInt16LE(at: lhOffset + 26))
+        let extraLen = Int(data.readUInt16LE(at: lhOffset + 28))
+        let payloadStart = lhOffset + 30 + nameLen + extraLen
+        let payloadEnd = payloadStart + Int(entry.compressedSize)
+        guard payloadEnd <= data.count else { throw IPAParserError.invalidZip }
+
+        let rawSlice = data.subdata(in: payloadStart..<payloadEnd)
+
+        switch entry.compressionMethod {
+        case 0:
+            return rawSlice
+        case 8:
+            return try inflateRawDeflate(rawSlice, expectedSize: Int(entry.uncompressedSize))
+        default:
+            throw IPAParserError.invalidZip
+        }
+    }
+
+    nonisolated private static func inflateRawDeflate(_ input: Data, expectedSize: Int) throws -> Data {
+        var stream = z_stream()
+        guard inflateInit2_(&stream, -15, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)) == Z_OK else {
+            throw IPAParserError.invalidZip
+        }
+        defer { inflateEnd(&stream) }
+
+        var output = Data(capacity: max(expectedSize, 1024))
+        let chunkSize = 16384
+        var buffer = [UInt8](repeating: 0, count: chunkSize)
+
+        try input.withUnsafeBytes { (rawBuf: UnsafeRawBufferPointer) in
+            guard let baseAddr = rawBuf.baseAddress?.assumingMemoryBound(to: Bytef.self) else {
+                throw IPAParserError.invalidZip
+            }
+            stream.next_in = UnsafeMutablePointer(mutating: baseAddr)
+            stream.avail_in = uInt(input.count)
+
+            var status: Int32 = Z_OK
+            while status != Z_STREAM_END {
+                status = buffer.withUnsafeMutableBufferPointer { outBuf in
+                    stream.next_out = outBuf.baseAddress
+                    stream.avail_out = uInt(chunkSize)
+                    return inflate(&stream, Z_NO_FLUSH)
+                }
+
+                if status != Z_OK && status != Z_STREAM_END {
+                    throw IPAParserError.invalidZip
+                }
+
+                let produced = chunkSize - Int(stream.avail_out)
+                if produced > 0 {
+                    output.append(buffer, count: produced)
+                }
+            }
+        }
+
+        return output
+    }
+}
+
+private extension Data {
+    nonisolated func readUInt16LE(at offset: Int) -> UInt16 {
+        UInt16(self[offset]) | (UInt16(self[offset + 1]) << 8)
+    }
+
+    nonisolated func readUInt32LE(at offset: Int) -> UInt32 {
+        UInt32(self[offset]) |
+        (UInt32(self[offset + 1]) << 8) |
+        (UInt32(self[offset + 2]) << 16) |
+        (UInt32(self[offset + 3]) << 24)
+    }
+}
+
+private struct IPAPreviewCard: View {
+    let metadata: IPAMetadata
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Group {
+                if let icon = metadata.icon {
+                    Image(uiImage: icon)
+                        .resizable()
+                        .scaledToFill()
+                } else {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color.secondary.opacity(0.2))
+                        .overlay(Image(systemName: "app.fill").foregroundStyle(.secondary))
+                }
+            }
+            .frame(width: 56, height: 56)
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(metadata.appName)
+                    .font(.headline)
+                    .lineLimit(1)
+
+                Text(metadata.bundleIdentifier)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+
+                HStack(spacing: 6) {
+                    Text("v\(metadata.formattedVersion)")
+                    Text("•")
+                    Text(metadata.formattedMinOS)
+                    Text("•")
+                    Text(metadata.compatibility)
+                    Text("•")
+                    Text(metadata.formattedFileSize)
+                }
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(12)
+        .background(Color(.secondarySystemBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+}
 
 // MARK: - Pairing classification
 
@@ -237,6 +634,20 @@ struct ContentView: View {
             .buttonStyle(.bordered)
             .padding(.horizontal)
 
+            // Parsed IPA metadata preview
+            if vm.isParsingIpa {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text("Reading IPA metadata…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal)
+            } else if let metadata = vm.ipaMetadata {
+                IPAPreviewCard(metadata: metadata)
+                    .padding(.horizontal)
+            }
+
             // Install button
             Button {
                 Task { await vm.install() }
@@ -287,6 +698,8 @@ struct ContentView: View {
 final class InstallViewModel: ObservableObject {
     @Published var pairingKind: PairingKind = .none
     @Published var ipaURL: URL?
+    @Published var ipaMetadata: IPAMetadata?
+    @Published var isParsingIpa = false
     @Published var isInstalling = false
     @Published var progress: Int32 = 0
     @Published var log = "Ready.\n"
@@ -370,9 +783,32 @@ final class InstallViewModel: ObservableObject {
 
             ipaURL = src
             appendLog("Selected IPA: \(src.lastPathComponent)")
+            parseSelectedIpa(at: src, alreadyScoped: scoped)
         case .failure(let err):
             let nsErr = err as NSError
             appendLog("IPA import failed/cancelled: \(nsErr.localizedDescription) (domain=\(nsErr.domain) code=\(nsErr.code))")
+        }
+    }
+
+    private func parseSelectedIpa(at url: URL, alreadyScoped: Bool) {
+        isParsingIpa = true
+        ipaMetadata = nil
+
+        Task {
+            do {
+                let parsed = try await Task.detached(priority: .userInitiated) {
+                    try IPAParser.parse(ipaURL: url, alreadyScoped: alreadyScoped)
+                }.value
+
+                guard self.ipaURL == url else { return }
+                self.ipaMetadata = parsed
+                self.isParsingIpa = false
+                self.appendLog("Parsed IPA: \(parsed.appName) (\(parsed.bundleIdentifier)) v\(parsed.formattedVersion) • \(parsed.formattedMinOS)")
+            } catch {
+                guard self.ipaURL == url else { return }
+                self.isParsingIpa = false
+                self.appendLog("Could not parse IPA metadata: \(error.localizedDescription)")
+            }
         }
     }
 
@@ -437,6 +873,8 @@ final class InstallViewModel: ObservableObject {
             logEvent("IPA stopAccessingSecurityScopedResource called")
         }
         ipaURL = nil
+        ipaMetadata = nil
+        isParsingIpa = false
     }
 
     private static func isReadableFile(at url: URL) -> Bool {
