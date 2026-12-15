@@ -655,13 +655,17 @@ struct ContentView: View {
                 if vm.isInstalling {
                     ProgressView()
                         .frame(maxWidth: .infinity)
+                } else if vm.isInstalled {
+                    Label("Installed", systemImage: "checkmark.circle.fill")
+                        .frame(maxWidth: .infinity)
                 } else {
                     Text("Install IPA")
                         .frame(maxWidth: .infinity)
                 }
             }
             .buttonStyle(.borderedProminent)
-            .disabled(!vm.canInstall || vm.isInstalling)
+            .tint(vm.isInstalled ? .green : .accentColor)
+            .disabled(!vm.canInstall || vm.isInstalling || vm.isInstalled)
             .padding(.horizontal)
 
             // Progress
@@ -701,6 +705,7 @@ final class InstallViewModel: ObservableObject {
     @Published var ipaMetadata: IPAMetadata?
     @Published var isParsingIpa = false
     @Published var isInstalling = false
+    @Published var isInstalled = false
     @Published var progress: Int32 = 0
     @Published var log = "Ready.\n"
 
@@ -708,7 +713,7 @@ final class InstallViewModel: ObservableObject {
     private var hasActiveIpaSecurityScope = false
 
     var canInstall: Bool {
-        pairingKind.allowsInstall && ipaURL != nil
+        pairingKind.allowsInstall && ipaURL != nil && !isInstalled
     }
 
     init() {
@@ -770,6 +775,7 @@ final class InstallViewModel: ObservableObject {
             }
 
             clearSelectedIpa()
+            isInstalled = false
 
             let scoped = src.startAccessingSecurityScopedResource()
             hasActiveIpaSecurityScope = scoped
@@ -826,6 +832,7 @@ final class InstallViewModel: ObservableObject {
         }
 
         isInstalling = true
+        isInstalled = false
         progress = 0
         appendLog("Starting install…")
 
@@ -855,6 +862,7 @@ final class InstallViewModel: ObservableObject {
 
         isInstalling = false
         if code == 0 {
+            isInstalled = true
             appendLog("Success.")
         } else {
             appendLog("Failed with code \(code).")
@@ -875,6 +883,7 @@ final class InstallViewModel: ObservableObject {
         ipaURL = nil
         ipaMetadata = nil
         isParsingIpa = false
+        isInstalled = false
     }
 
     private static func isReadableFile(at url: URL) -> Bool {
