@@ -349,9 +349,80 @@ private extension Data {
     }
 }
 
+// MARK: - App Store Catalog Lookup (Delisted Detection)
+
+private struct ITunesLookupResponse: Sendable {
+    let resultCount: Int
+}
+
+extension ITunesLookupResponse: nonisolated Decodable {}
+
+enum AppStoreCatalogClient {
+    private static let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 3.5
+        config.timeoutIntervalForResource = 10.0
+        config.waitsForConnectivity = false
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: config)
+    }()
+
+    /// Queries the App Store lookup endpoint for `bundleId`.
+    /// Returns `true` if confirmed delisted (`resultCount == 0`), `false` if listed,
+    /// or `nil` if offline, timed out, or unreachable after retries.
+    nonisolated static func isAppDelisted(
+        bundleId: String,
+        maxRetries: Int = 2
+    ) async -> Bool? {
+        guard !bundleId.isEmpty,
+              bundleId != "Unknown",
+              var components = URLComponents(string: "https://itunes.apple.com/lookup")
+        else {
+            return nil
+        }
+
+        components.queryItems = [
+            URLQueryItem(name: "bundleId", value: bundleId)
+        ]
+
+        guard let url = components.url else { return nil }
+
+        for attempt in 0...maxRetries {
+            if Task.isCancelled { return nil }
+
+            do {
+                let (data, response) = try await session.data(from: url)
+                guard let http = response as? HTTPURLResponse else { continue }
+
+                if (200..<300).contains(http.statusCode) {
+                    let decoded = try JSONDecoder().decode(ITunesLookupResponse.self, from: data)
+                    return decoded.resultCount == 0
+                }
+
+                // Do not retry client errors other than 429 rate-limit
+                if (400..<500).contains(http.statusCode) && http.statusCode != 429 {
+                    return nil
+                }
+            } catch is CancellationError {
+                return nil
+            } catch {
+                // Weak network / timeout / DNS failure: retry up to `maxRetries`
+            }
+
+            if attempt < maxRetries {
+                let backoffNs = UInt64(400_000_000 * (attempt + 1))
+                try? await Task.sleep(nanoseconds: backoffNs)
+            }
+        }
+
+        return nil
+    }
+}
+
 private struct IPAPreviewCard: View {
     let metadata: IPAMetadata
     let installedVersionText: String?
+    let isDelisted: Bool
 
     var body: some View {
         HStack(spacing: 12) {
@@ -370,9 +441,21 @@ private struct IPAPreviewCard: View {
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 
             VStack(alignment: .leading, spacing: 3) {
-                Text(metadata.appName)
-                    .font(.headline)
-                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(metadata.appName)
+                        .font(.headline)
+                        .lineLimit(1)
+
+                    if isDelisted {
+                        Text("Delisted")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.pink)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.pink.opacity(0.14))
+                            .clipShape(Capsule())
+                    }
+                }
 
                 Text(metadata.bundleIdentifier)
                     .font(.caption)
@@ -715,7 +798,8 @@ struct ContentView: View {
             } else if let metadata = vm.ipaMetadata {
                 IPAPreviewCard(
                     metadata: metadata,
-                    installedVersionText: vm.installedVersionSummary
+                    installedVersionText: vm.installedVersionSummary,
+                    isDelisted: vm.isAppDelisted
                 )
                 .padding(.horizontal)
             }
@@ -787,6 +871,7 @@ final class InstallViewModel: ObservableObject {
     @Published var isCheckingInstalled = false
     @Published var isInstalling = false
     @Published var isInstalled = false
+    @Published var isAppDelisted = false
     @Published var installAction: InstallAction = .install
     @Published var installedStatus: InstalledAppStatus?
     @Published var progress: Int32 = 0
@@ -794,6 +879,7 @@ final class InstallViewModel: ObservableObject {
 
     private var pairingURL: URL?
     private var hasActiveIpaSecurityScope = false
+    private var delistedLookupTask: Task<Void, Never>?
 
     var canInstall: Bool {
         pairingKind.allowsInstall && ipaURL != nil && !isInstalled
@@ -896,6 +982,7 @@ final class InstallViewModel: ObservableObject {
         isParsingIpa = true
         ipaMetadata = nil
         installedStatus = nil
+        isAppDelisted = false
         installAction = .install
 
         Task {
@@ -909,10 +996,34 @@ final class InstallViewModel: ObservableObject {
                 self.isParsingIpa = false
                 self.appendLog("Parsed IPA: \(parsed.appName) (\(parsed.bundleIdentifier)) v\(parsed.formattedVersion) • \(parsed.formattedMinOS)")
                 self.checkInstalledStatusIfPossible(for: parsed)
+                self.checkAppStoreListingIfPossible(for: parsed)
             } catch {
                 guard self.ipaURL == url else { return }
                 self.isParsingIpa = false
                 self.appendLog("Could not parse IPA metadata: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func checkAppStoreListingIfPossible(for metadata: IPAMetadata) {
+        delistedLookupTask?.cancel()
+        isAppDelisted = false
+
+        let targetURL = ipaURL
+        let bundleId = metadata.bundleIdentifier
+        guard !bundleId.isEmpty, bundleId != "Unknown" else { return }
+
+        delistedLookupTask = Task {
+            let delisted = await Task.detached(priority: .utility) {
+                await AppStoreCatalogClient.isAppDelisted(bundleId: bundleId)
+            }.value
+
+            guard !Task.isCancelled, self.ipaURL == targetURL else { return }
+            if let delisted {
+                self.isAppDelisted = delisted
+                if delisted {
+                    self.appendLog("App Store lookup: no listing found for \(bundleId) (Delisted).")
+                }
             }
         }
     }
@@ -1020,6 +1131,9 @@ final class InstallViewModel: ObservableObject {
     }
 
     func clearSelectedIpa() {
+        delistedLookupTask?.cancel()
+        delistedLookupTask = nil
+
         if hasActiveIpaSecurityScope, let current = ipaURL {
             current.stopAccessingSecurityScopedResource()
             hasActiveIpaSecurityScope = false
@@ -1028,6 +1142,7 @@ final class InstallViewModel: ObservableObject {
         ipaURL = nil
         ipaMetadata = nil
         installedStatus = nil
+        isAppDelisted = false
         installAction = .install
         isParsingIpa = false
         isCheckingInstalled = false
