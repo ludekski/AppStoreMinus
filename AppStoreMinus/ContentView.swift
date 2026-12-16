@@ -1,6 +1,7 @@
 import SwiftUI
 import UniformTypeIdentifiers
 import UIKit
+import Network
 import zlib
 internal import Combine
 
@@ -863,6 +864,146 @@ private func classifyPairingFile(at url: URL) -> PairingKind {
     return hasRemote ? .remote : .lockdown
 }
 
+// MARK: - VPN Tunnel Detection
+
+enum VpnTunnelStatus: Equatable {
+    case checking
+    case active
+    case inactive
+
+    var shortText: String {
+        switch self {
+        case .checking:
+            return "Checking VPN"
+        case .active:
+            return "VPN Active"
+        case .inactive:
+            return "VPN Off"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .checking:
+            return "arrow.triangle.2.circlepath"
+        case .active:
+            return "circle.fill"
+        case .inactive:
+            return "exclamationmark.circle.fill"
+        }
+    }
+
+    var tintColor: Color {
+        switch self {
+        case .checking:
+            return .secondary
+        case .active:
+            return .green
+        case .inactive:
+            return .orange
+        }
+    }
+}
+
+private final class LockedFlag: @unchecked Sendable {
+    nonisolated private final class State: @unchecked Sendable {
+        nonisolated(unsafe) var value = false
+        nonisolated init() {}
+    }
+
+    nonisolated private let lock = NSLock()
+    nonisolated private let state = State()
+
+    nonisolated init() {}
+
+    nonisolated func trySet() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if state.value { return false }
+        state.value = true
+        return true
+    }
+}
+
+enum VpnTunnelMonitor {
+    /// Non-blocking check for an active remote-pairing / tunnel interface.
+    nonisolated static func checkTunnelActive(
+        host: String = "10.7.0.1",
+        port: UInt16 = 49152,
+        timeout: TimeInterval = 1.0
+    ) async -> Bool {
+        if await canConnect(host: host, port: port, timeout: timeout) {
+            return true
+        }
+        return await hasVirtualOrOtherInterface(timeout: 0.35)
+    }
+
+    nonisolated private static func canConnect(
+        host: String,
+        port: UInt16,
+        timeout: TimeInterval
+    ) async -> Bool {
+        guard let nwPort = NWEndpoint.Port(rawValue: port) else { return false }
+        let connection = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: .tcp)
+
+        return await withCheckedContinuation { cont in
+            let flag = LockedFlag()
+            let queue = DispatchQueue(label: "appstoreminus.vpn.tcp")
+
+            connection.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    if flag.trySet() {
+                        connection.cancel()
+                        cont.resume(returning: true)
+                    }
+                case .failed, .cancelled:
+                    if flag.trySet() {
+                        cont.resume(returning: false)
+                    }
+                default:
+                    break
+                }
+            }
+
+            connection.start(queue: queue)
+
+            queue.asyncAfter(deadline: .now() + timeout) {
+                if flag.trySet() {
+                    connection.cancel()
+                    cont.resume(returning: false)
+                }
+            }
+        }
+    }
+
+    nonisolated private static func hasVirtualOrOtherInterface(timeout: TimeInterval) async -> Bool {
+        let monitor = NWPathMonitor()
+
+        return await withCheckedContinuation { cont in
+            let flag = LockedFlag()
+            let queue = DispatchQueue(label: "appstoreminus.vpn.path")
+
+            monitor.pathUpdateHandler = { path in
+                let active = path.status == .satisfied && path.usesInterfaceType(.other)
+                if flag.trySet() {
+                    monitor.cancel()
+                    cont.resume(returning: active)
+                }
+            }
+
+            monitor.start(queue: queue)
+
+            queue.asyncAfter(deadline: .now() + timeout) {
+                if flag.trySet() {
+                    monitor.cancel()
+                    cont.resume(returning: false)
+                }
+            }
+        }
+    }
+}
+
 // MARK: - Document picker
 
 private enum ActiveImporter: String, Identifiable {
@@ -939,6 +1080,7 @@ private struct DocumentPickerRepresentable: UIViewControllerRepresentable {
 // MARK: - Main view
 
 struct ContentView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var vm = InstallViewModel()
     @State private var activeImporter: ActiveImporter?
     @State private var showingDetailSheet = false
@@ -948,12 +1090,27 @@ struct ContentView: View {
             if #available(iOS 16, *) {
                 NavigationStack {
                     mainContent
+                        .toolbar {
+                            ToolbarItem(placement: .topBarTrailing) {
+                                vpnStatusButton
+                            }
+                        }
                 }
             } else {
                 NavigationView {
                     mainContent
+                        .toolbar {
+                            ToolbarItem(placement: .navigationBarTrailing) {
+                                vpnStatusButton
+                            }
+                        }
                 }
                 .navigationViewStyle(.stack)
+            }
+        }
+        .onChange(of: scenePhase) { newPhase in
+            if newPhase == .active {
+                vm.refreshVpnStatus(reason: "foreground")
             }
         }
         .sheet(item: $activeImporter) { importer in
@@ -1006,6 +1163,25 @@ struct ContentView: View {
         }
     }
 
+    private var vpnStatusButton: some View {
+        Button {
+            vm.refreshVpnStatus(reason: "tap")
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: vm.vpnStatus.systemImage)
+                    .font(.caption2)
+                    .foregroundStyle(vm.vpnStatus.tintColor)
+                Text(vm.vpnStatus.shortText)
+                    .font(.caption.weight(.medium))
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("VPN status: \(vm.vpnStatus.shortText). Tap to refresh.")
+    }
+
     @ViewBuilder
     private var mainContent: some View {
         VStack(spacing: 20) {
@@ -1029,7 +1205,7 @@ struct ContentView: View {
 
             // VPN reminder
             Label(
-                "LocalDevVPN (or SideStore VPN) must be active before installing.",
+                "LocalDevVPN (or SideStore VPN) must be active before installing",
                 systemImage: "network"
             )
             .font(.caption)
@@ -1115,6 +1291,7 @@ struct ContentView: View {
 @MainActor
 final class InstallViewModel: ObservableObject {
     @Published var pairingKind: PairingKind = .none
+    @Published var vpnStatus: VpnTunnelStatus = .checking
     @Published var ipaURL: URL?
     @Published var ipaMetadata: IPAMetadata?
     @Published var isParsingIpa = false
@@ -1130,6 +1307,8 @@ final class InstallViewModel: ObservableObject {
     private var pairingURL: URL?
     private var hasActiveIpaSecurityScope = false
     private var delistedLookupTask: Task<Void, Never>?
+    private var vpnPollTask: Task<Void, Never>?
+    private var vpnBackgroundLoopTask: Task<Void, Never>?
 
     var canInstall: Bool {
         pairingKind.allowsInstall && ipaURL != nil && !isInstalled
@@ -1153,10 +1332,65 @@ final class InstallViewModel: ObservableObject {
         } else {
             appendLog("No saved pairing file on launch.")
         }
+
+        startBackgroundVpnPolling()
+        refreshVpnStatus(reason: "launch")
+    }
+
+    deinit {
+        vpnPollTask?.cancel()
+        vpnBackgroundLoopTask?.cancel()
     }
 
     func logEvent(_ line: String) {
         appendLog("[LOG] \(line)")
+    }
+
+    func refreshVpnStatus(reason: String = "manual") {
+        vpnPollTask?.cancel()
+        if reason == "tap" {
+            vpnStatus = .checking
+        }
+
+        vpnPollTask = Task {
+            let active = await Task.detached(priority: .utility) {
+                await VpnTunnelMonitor.checkTunnelActive()
+            }.value
+
+            guard !Task.isCancelled else { return }
+            let nextStatus: VpnTunnelStatus = active ? .active : .inactive
+            if self.vpnStatus != nextStatus {
+                let previous = self.vpnStatus
+                self.vpnStatus = nextStatus
+                self.appendLog("VPN status (\(reason)) → \(active ? "active" : "inactive")")
+
+                if active && previous != .active, let metadata = self.ipaMetadata {
+                    self.checkInstalledStatusIfPossible(for: metadata)
+                }
+            }
+        }
+    }
+
+    private func startBackgroundVpnPolling() {
+        vpnBackgroundLoopTask?.cancel()
+        vpnBackgroundLoopTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 6_000_000_000)
+                guard !Task.isCancelled, let self else { break }
+                let active = await Task.detached(priority: .utility) {
+                    await VpnTunnelMonitor.checkTunnelActive()
+                }.value
+                guard !Task.isCancelled else { break }
+                let nextStatus: VpnTunnelStatus = active ? .active : .inactive
+                if self.vpnStatus != nextStatus {
+                    let previous = self.vpnStatus
+                    self.vpnStatus = nextStatus
+                    if active && previous != .active, let metadata = self.ipaMetadata {
+                        self.checkInstalledStatusIfPossible(for: metadata)
+                    }
+                }
+            }
+        }
     }
 
     func handlePairingImport(_ result: Result<[URL], Error>) {
@@ -1177,6 +1411,7 @@ final class InstallViewModel: ObservableObject {
                 pairingURL = dest
                 pairingKind = classifyPairingFile(at: dest)
                 appendLog("Pairing file imported → \(pairingKind.statusText)")
+                refreshVpnStatus(reason: "pairing_import")
 
                 if let metadata = ipaMetadata {
                     checkInstalledStatusIfPossible(for: metadata)
@@ -1221,6 +1456,7 @@ final class InstallViewModel: ObservableObject {
 
             ipaURL = src
             appendLog("Selected IPA: \(src.lastPathComponent)")
+            refreshVpnStatus(reason: "ipa_import")
             parseSelectedIpa(at: src, alreadyScoped: scoped)
         case .failure(let err):
             let nsErr = err as NSError
