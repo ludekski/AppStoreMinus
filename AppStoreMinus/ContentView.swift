@@ -28,8 +28,24 @@ struct IPAMetadata: @unchecked Sendable {
         return "\(version) (\(buildNumber))"
     }
 
+    var formattedDetailVersion: String {
+        if buildNumber.isEmpty || buildNumber == version {
+            return version
+        }
+        return "\(version) (Build \(buildNumber))"
+    }
+
     var formattedMinOS: String {
         minimumOSVersion.isEmpty ? "Unknown" : "iOS \(minimumOSVersion)+"
+    }
+
+    var detailCompatibility: String {
+        switch compatibility {
+        case "iPhone & iPad":
+            return "Universal (iPhone & iPad)"
+        default:
+            return compatibility
+        }
     }
 }
 
@@ -419,77 +435,72 @@ enum AppStoreCatalogClient {
     }
 }
 
+// MARK: - App Preview Card & Detail Sheet
+
 private struct IPAPreviewCard: View {
     let metadata: IPAMetadata
-    let installedVersionText: String?
     let isDelisted: Bool
     let installAction: InstallAction
     let isCheckingInstalled: Bool
     let isInstalling: Bool
     let isInstalled: Bool
     let canInstall: Bool
+    let onTapCard: () -> Void
     let onInstall: () -> Void
 
     var body: some View {
         HStack(spacing: 12) {
-            Group {
-                if let icon = metadata.icon {
-                    Image(uiImage: icon)
-                        .resizable()
-                        .scaledToFill()
-                } else {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(Color.secondary.opacity(0.2))
-                        .overlay(Image(systemName: "app.fill").foregroundStyle(.secondary))
-                }
-            }
-            .frame(width: 56, height: 56)
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(metadata.appName)
-                        .font(.headline)
-                        .lineLimit(1)
-
-                    if isDelisted {
-                        Text("Delisted")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.pink)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.pink.opacity(0.14))
-                            .clipShape(Capsule())
+            HStack(spacing: 12) {
+                Group {
+                    if let icon = metadata.icon {
+                        Image(uiImage: icon)
+                            .resizable()
+                            .scaledToFill()
+                    } else {
+                        RoundedRectangle(cornerRadius: 13, style: .continuous)
+                            .fill(Color.secondary.opacity(0.2))
+                            .overlay(
+                                Text(String(metadata.appName.prefix(1)).uppercased())
+                                    .font(.headline)
+                                    .foregroundStyle(.secondary)
+                            )
                     }
                 }
+                .frame(width: 56, height: 56)
+                .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
 
-                Text(metadata.bundleIdentifier)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(metadata.appName)
+                            .font(.headline)
+                            .lineLimit(1)
 
-                HStack(spacing: 6) {
-                    Text("v\(metadata.formattedVersion)")
-                    Text("•")
-                    Text(metadata.formattedMinOS)
-                    Text("•")
-                    Text(metadata.compatibility)
-                    Text("•")
-                    Text(metadata.formattedFileSize)
-                }
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+                        if isDelisted {
+                            Text("Delisted")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.pink)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.pink.opacity(0.14))
+                                .clipShape(Capsule())
+                        }
+                    }
 
-                if let installedVersionText {
-                    Text("Installed on device: \(installedVersionText)")
+                    Text(metadata.bundleIdentifier)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+
+                    Text("v\(metadata.version) • \(metadata.formattedMinOS) • \(metadata.formattedFileSize)")
                         .font(.caption2)
-                        .foregroundStyle(.blue)
+                        .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
-            }
 
-            Spacer(minLength: 8)
+                Spacer(minLength: 4)
+            }
+            .contentShape(Rectangle())
+            .onTapGesture(perform: onTapCard)
 
             Button(action: onInstall) {
                 if isInstalling || isCheckingInstalled {
@@ -511,6 +522,221 @@ private struct IPAPreviewCard: View {
         .padding(12)
         .background(Color(.secondarySystemBackground))
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+}
+
+private struct IPADetailSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    let metadata: IPAMetadata
+    let sourceFileName: String
+    let installedVersionText: String?
+    let isDelisted: Bool
+    let installAction: InstallAction
+    let isCheckingInstalled: Bool
+    let isInstalling: Bool
+    let isInstalled: Bool
+    let progress: Int32
+    let canInstall: Bool
+    let onInstall: () -> Void
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                // Top dismiss button
+                HStack {
+                    Spacer()
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 30, height: 30)
+                            .background(Color(.tertiarySystemFill))
+                            .clipShape(Circle())
+                    }
+                    .accessibilityLabel("Close details")
+                }
+
+                // App hero header
+                HStack(alignment: .center, spacing: 16) {
+                    Group {
+                        if let icon = metadata.icon {
+                            Image(uiImage: icon)
+                                .resizable()
+                                .scaledToFill()
+                        } else {
+                            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                .fill(Color.secondary.opacity(0.2))
+                                .overlay(
+                                    Text(String(metadata.appName.prefix(1)).uppercased())
+                                        .font(.title2.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                )
+                        }
+                    }
+                    .frame(width: 82, height: 82)
+                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(metadata.appName)
+                            .font(.title2.weight(.bold))
+                            .lineLimit(2)
+
+                        Text("v\(metadata.version) • \(metadata.bundleIdentifier)")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+
+                        HStack(spacing: 6) {
+                            Text(metadata.compatibility == "iPhone & iPad" ? "Universal" : metadata.compatibility)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color(.tertiarySystemFill))
+                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+
+                            if isDelisted {
+                                Text("Delisted")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.pink)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(Color.pink.opacity(0.14))
+                                    .clipShape(Capsule())
+                            }
+                        }
+                    }
+
+                    Spacer(minLength: 0)
+                }
+
+                // Full-width primary action button
+                VStack(spacing: 8) {
+                    Button(action: onInstall) {
+                        if isInstalling || isCheckingInstalled {
+                            HStack(spacing: 8) {
+                                ProgressView()
+                                    .tint(.white)
+                                Text(isCheckingInstalled ? "Checking…" : "\(progress)%")
+                                    .font(.headline)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                        } else if isInstalled {
+                            Text("Installed")
+                                .font(.headline)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
+                        } else {
+                            Text(installAction.buttonTitle)
+                                .font(.headline)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(isInstalled ? .green : .accentColor)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .disabled(!canInstall || isInstalling || isCheckingInstalled || isInstalled)
+
+                    if isInstalling {
+                        ProgressView(value: Double(progress), total: 100)
+                    }
+                }
+
+                // Device status banner (only shown when already installed on device)
+                if let installedVersionText {
+                    HStack {
+                        Text("Installed on Device")
+                            .font(.subheadline.weight(.medium))
+                        Spacer()
+                        Text(installedVersionText)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                    .background(Color(.secondarySystemBackground))
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+
+                // INFORMATION section
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("INFORMATION")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 4)
+
+                    VStack(spacing: 0) {
+                        DetailInfoRow(label: "Bundle Identifier", value: metadata.bundleIdentifier)
+                        Divider().padding(.leading, 14)
+                        DetailInfoRow(label: "Version", value: metadata.formattedDetailVersion)
+                        Divider().padding(.leading, 14)
+                        DetailInfoRow(label: "Minimum OS", value: metadata.formattedMinOS)
+                        Divider().padding(.leading, 14)
+                        DetailInfoRow(label: "Compatibility", value: metadata.detailCompatibility)
+                        Divider().padding(.leading, 14)
+                        DetailInfoRow(label: "File Size", value: metadata.formattedFileSize)
+                        if let exec = metadata.executableName, !exec.isEmpty {
+                            Divider().padding(.leading, 14)
+                            DetailInfoRow(label: "Executable", value: exec)
+                        }
+                        Divider().padding(.leading, 14)
+                        DetailInfoRow(label: "Target Path", value: "PublicStaging/temp_restore.ipa")
+                    }
+                    .background(Color(.secondarySystemBackground))
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+
+                // Downgrade notice callout
+                if installAction == .downgrade {
+                    Text("Notice: iOS supports in-place downgrades without uninstalling, preserving your data. However, data schema compatibility is not guaranteed across different app versions.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .padding(14)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color(.secondarySystemBackground))
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+
+                // Source archive caption
+                if !sourceFileName.isEmpty {
+                    Text("Extracted from \(sourceFileName)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 4)
+                }
+            }
+            .padding(20)
+        }
+        .background(Color(.systemGroupedBackground))
+    }
+}
+
+private struct DetailInfoRow: View {
+    let label: String
+    let value: String
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text(label)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.primary)
+
+            Spacer(minLength: 8)
+
+            Text(value)
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.trailing)
+                .lineLimit(2)
+                .textSelection(.enabled)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
     }
 }
 
@@ -715,6 +941,7 @@ private struct DocumentPickerRepresentable: UIViewControllerRepresentable {
 struct ContentView: View {
     @StateObject private var vm = InstallViewModel()
     @State private var activeImporter: ActiveImporter?
+    @State private var showingDetailSheet = false
 
     var body: some View {
         Group {
@@ -749,6 +976,33 @@ struct ContentView: View {
                     }
                 }
             )
+        }
+        .sheet(isPresented: $showingDetailSheet) {
+            if let metadata = vm.ipaMetadata {
+                let detailView = IPADetailSheet(
+                    metadata: metadata,
+                    sourceFileName: vm.ipaURL?.lastPathComponent ?? "",
+                    installedVersionText: vm.installedVersionSummary,
+                    isDelisted: vm.isAppDelisted,
+                    installAction: vm.installAction,
+                    isCheckingInstalled: vm.isCheckingInstalled,
+                    isInstalling: vm.isInstalling,
+                    isInstalled: vm.isInstalled,
+                    progress: vm.progress,
+                    canInstall: vm.canInstall,
+                    onInstall: {
+                        Task { await vm.install() }
+                    }
+                )
+
+                if #available(iOS 16, *) {
+                    detailView
+                        .presentationDetents([.large])
+                        .presentationDragIndicator(.visible)
+                } else {
+                    detailView
+                }
+            }
         }
     }
 
@@ -812,13 +1066,15 @@ struct ContentView: View {
             } else if let metadata = vm.ipaMetadata {
                 IPAPreviewCard(
                     metadata: metadata,
-                    installedVersionText: vm.installedVersionSummary,
                     isDelisted: vm.isAppDelisted,
                     installAction: vm.installAction,
                     isCheckingInstalled: vm.isCheckingInstalled,
                     isInstalling: vm.isInstalling,
                     isInstalled: vm.isInstalled,
                     canInstall: vm.canInstall,
+                    onTapCard: {
+                        showingDetailSheet = true
+                    },
                     onInstall: {
                         Task { await vm.install() }
                     }
@@ -1047,7 +1303,7 @@ final class InstallViewModel: ObservableObject {
             self.isCheckingInstalled = false
 
             guard let status else {
-                self.appendLog("Could not query device (tunnel inactive or unreachable); defaulting to Install IPA.")
+                self.appendLog("Could not query device (tunnel inactive or unreachable); defaulting to Install.")
                 self.installAction = .install
                 return
             }
