@@ -1003,15 +1003,15 @@ enum PairingKind {
 
     var statusText: String {
         switch self {
-        case .none: return "No Remote Pairing file"
-        case .remote: return "Remote Pairing file loaded"
-        case .lockdown: return "Lockdown Pairing unsupported"
+        case .none: return "No Pairing"
+        case .remote: return "Remote Pairing"
+        case .lockdown: return "Lockdown Pairing"
         }
     }
 
     var statusIcon: String {
         switch self {
-        case .none: return "xmark.seal"
+        case .none: return "plus.diamond"
         case .remote: return "checkmark.seal.fill"
         case .lockdown: return "xmark.seal.fill"
         }
@@ -1019,7 +1019,7 @@ enum PairingKind {
 
     var statusColor: Color {
         switch self {
-        case .none: return .secondary
+        case .none: return .accentColor
         case .remote: return .green
         case .lockdown: return .red
         }
@@ -1292,8 +1292,11 @@ struct ContentView: View {
                 NavigationStack {
                     mainContent
                         .toolbar {
-                            ToolbarItem(placement: .topBarTrailing) {
-                                vpnStatusButton
+                            ToolbarItemGroup(placement: .topBarTrailing) {
+                                HStack(spacing: 6) {
+                                    pairingStatusButton
+                                    vpnStatusButton
+                                }
                             }
                         }
                 }
@@ -1301,8 +1304,11 @@ struct ContentView: View {
                 NavigationView {
                     mainContent
                         .toolbar {
-                            ToolbarItem(placement: .navigationBarTrailing) {
-                                vpnStatusButton
+                            ToolbarItemGroup(placement: .navigationBarTrailing) {
+                                HStack(spacing: 6) {
+                                    pairingStatusButton
+                                    vpnStatusButton
+                                }
                             }
                         }
                 }
@@ -1363,6 +1369,28 @@ struct ContentView: View {
             }
         }
     }
+    
+    private var pairingStatusButton: some View {
+        Button {
+            vm.logEvent("Tap pairing -> presenting sheet")
+            activeImporter = .pairing
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: vm.pairingKind.statusIcon)
+                    .font(.caption2)
+                    .foregroundStyle(vm.pairingKind.statusColor)
+                Text(vm.pairingKind.statusText)
+                    .font(.caption.weight(.medium))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 4)
+            .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(vm.pairingKind.statusText). Tap to import pairing file.")
+    }
 
     private var vpnStatusButton: some View {
         Button {
@@ -1374,8 +1402,10 @@ struct ContentView: View {
                     .foregroundStyle(vm.vpnStatus.tintColor)
                 Text(vm.vpnStatus.shortText)
                     .font(.caption.weight(.medium))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
-            .padding(.horizontal, 8)
+            .padding(.horizontal, 6)
             .padding(.vertical, 4)
             .clipShape(Capsule())
         }
@@ -1386,24 +1416,7 @@ struct ContentView: View {
     @ViewBuilder
     private var mainContent: some View {
         VStack(spacing: 20) {
-            // Pairing status
-            HStack {
-                Image(systemName: vm.pairingKind.statusIcon)
-                    .foregroundStyle(vm.pairingKind.statusColor)
-                Text(vm.pairingKind.statusText)
-                    .font(.subheadline)
-                Spacer()
-                Button {
-                    vm.logEvent("Tap pairing -> presenting sheet")
-                    activeImporter = .pairing
-                } label: {
-                    Image(systemName: "plus")
-                }
-                .buttonStyle(.bordered)
-                .accessibilityLabel("Import pairing file")
-            }
-            .padding(.horizontal)
-
+            
             // VPN reminder
             Label(
                 "LocalDevVPN (or SideStore VPN) must be active before installing",
