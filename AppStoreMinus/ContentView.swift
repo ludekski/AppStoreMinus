@@ -7,6 +7,22 @@ internal import Combine
 
 // MARK: - IPA Metadata & Parser
 
+enum FairPlayStatus: Sendable {
+    case encrypted
+    case decrypted
+    case unknown
+
+    var displayLabel: String {
+        switch self {
+        case .encrypted: return "FairPlay Encrypted"
+        case .decrypted: return "Decrypted / Unencrypted"
+        case .unknown: return "Unknown"
+        }
+    }
+}
+
+extension FairPlayStatus: nonisolated Equatable {}
+
 struct IPAMetadata: @unchecked Sendable {
     let appName: String
     let bundleIdentifier: String
@@ -16,6 +32,7 @@ struct IPAMetadata: @unchecked Sendable {
     let executableName: String?
     let compatibility: String
     let fileSizeBytes: Int64
+    let fairPlayStatus: FairPlayStatus
     let icon: UIImage?
 
     var formattedFileSize: String {
@@ -127,6 +144,17 @@ enum IPAParser {
         let minimumOSVersion = plist["MinimumOSVersion"] as? String ?? ""
         let compatibility = formatCompatibility(deviceFamilies: plist["UIDeviceFamily"] as? [Int])
 
+        let fairPlayStatus: FairPlayStatus = {
+            guard let exec = executableName, !exec.isEmpty else { return .unknown }
+            let execPath = "\(appPrefix)\(exec)"
+            guard let execEntry = entries.first(where: { $0.path == execPath }),
+                  let execData = try? ZipReader.extract(entry: execEntry, from: archiveData)
+            else {
+                return .unknown
+            }
+            return FairPlayInspector.inspectExecutable(data: execData)
+        }()
+
         let icon = extractIcon(
             from: plist,
             appPrefix: appPrefix,
@@ -143,6 +171,7 @@ enum IPAParser {
             executableName: executableName,
             compatibility: compatibility,
             fileSizeBytes: fileSize,
+            fairPlayStatus: fairPlayStatus,
             icon: icon
         )
     }
@@ -213,6 +242,141 @@ enum IPAParser {
         if path.contains("@2x") { return 200 }
         if path.contains("60x60") || path.contains("76x76") || path.contains("83.5x83.5") { return 150 }
         return 100
+    }
+}
+
+private enum FairPlayInspector {
+    // Mach-O magic constants
+    nonisolated private static let mhMagic32: UInt32 = 0xFEEDFACE
+    nonisolated private static let mhCigam32: UInt32 = 0xCEFAEDFE
+    nonisolated private static let mhMagic64: UInt32 = 0xFEEDFACF
+    nonisolated private static let mhCigam64: UInt32 = 0xCFFAEDFE
+
+    // Fat binary magic constants
+    nonisolated private static let fatMagic32: UInt32 = 0xCAFEBABE
+    nonisolated private static let fatCigam32: UInt32 = 0xBEBAFECA
+    nonisolated private static let fatMagic64: UInt32 = 0xCAFEBABF
+    nonisolated private static let fatCigam64: UInt32 = 0xBFBFAFE2
+
+    // Load command IDs
+    nonisolated private static let lcEncryptionInfo32: UInt32 = 0x21
+    nonisolated private static let lcEncryptionInfo64: UInt32 = 0x2C
+
+    nonisolated static func inspectExecutable(data: Data) -> FairPlayStatus {
+        guard data.count >= 4 else { return .unknown }
+
+        let rawMagic = data.readUInt32BE(at: 0)
+        switch rawMagic {
+        case fatMagic32, fatCigam32:
+            return inspectFat32(data: data, swap: rawMagic == fatCigam32)
+        case fatMagic64, fatCigam64:
+            return inspectFat64(data: data, swap: rawMagic == fatCigam64)
+        default:
+            return inspectThinMachO(data: data, offset: 0)
+        }
+    }
+
+    nonisolated private static func inspectFat32(data: Data, swap: Bool) -> FairPlayStatus {
+        guard data.count >= 8 else { return .unknown }
+        let archCount = Int(readUInt32(data, at: 4, swap: swap))
+        let archSize = 20
+        guard 8 + archCount * archSize <= data.count else { return .unknown }
+
+        var sawDecrypted = false
+        for i in 0..<archCount {
+            let base = 8 + i * archSize
+            let sliceOffset = Int(readUInt32(data, at: base + 8, swap: swap))
+            let sliceSize = Int(readUInt32(data, at: base + 12, swap: swap))
+            guard sliceOffset >= 0, sliceSize > 0, sliceOffset + sliceSize <= data.count else { continue }
+
+            let sliceData = data.subdata(in: sliceOffset..<(sliceOffset + sliceSize))
+            let status = inspectThinMachO(data: sliceData, offset: 0)
+            if status == .encrypted {
+                return .encrypted
+            } else if status == .decrypted {
+                sawDecrypted = true
+            }
+        }
+        return sawDecrypted ? .decrypted : .unknown
+    }
+
+    nonisolated private static func inspectFat64(data: Data, swap: Bool) -> FairPlayStatus {
+        guard data.count >= 8 else { return .unknown }
+        let archCount = Int(readUInt32(data, at: 4, swap: swap))
+        let archSize = 32
+        guard 8 + archCount * archSize <= data.count else { return .unknown }
+
+        var sawDecrypted = false
+        for i in 0..<archCount {
+            let base = 8 + i * archSize
+            let sliceOffset = Int(readUInt64(data, at: base + 8, swap: swap))
+            let sliceSize = Int(readUInt64(data, at: base + 16, swap: swap))
+            guard sliceOffset >= 0, sliceSize > 0, sliceOffset + sliceSize <= data.count else { continue }
+
+            let sliceData = data.subdata(in: sliceOffset..<(sliceOffset + sliceSize))
+            let status = inspectThinMachO(data: sliceData, offset: 0)
+            if status == .encrypted {
+                return .encrypted
+            } else if status == .decrypted {
+                sawDecrypted = true
+            }
+        }
+        return sawDecrypted ? .decrypted : .unknown
+    }
+
+    nonisolated private static func inspectThinMachO(data: Data, offset: Int) -> FairPlayStatus {
+        guard offset >= 0, offset + 28 <= data.count else { return .unknown }
+
+        let magic = data.readUInt32LE(at: offset)
+        let ncmds: Int
+        let headerSize: Int
+
+        switch magic {
+        case mhMagic32, mhCigam32:
+            let swap = (magic == mhCigam32)
+            ncmds = Int(readUInt32(data, at: offset + 16, swap: swap))
+            headerSize = 28
+        case mhMagic64, mhCigam64:
+            let swap = (magic == mhCigam64)
+            ncmds = Int(readUInt32(data, at: offset + 16, swap: swap))
+            headerSize = 32
+        default:
+            return .unknown
+        }
+
+        let swap = (magic == mhCigam32 || magic == mhCigam64)
+        var cursor = offset + headerSize
+
+        for _ in 0..<ncmds {
+            guard cursor + 8 <= data.count else { break }
+            let cmd = readUInt32(data, at: cursor, swap: swap)
+            let cmdSize = Int(readUInt32(data, at: cursor + 4, swap: swap))
+            guard cmdSize >= 8, cursor + cmdSize <= data.count else { break }
+
+            if cmd == lcEncryptionInfo32 || cmd == lcEncryptionInfo64 {
+                if cmdSize >= 20 {
+                    let cryptId = readUInt32(data, at: cursor + 16, swap: swap)
+                    return cryptId != 0 ? .encrypted : .decrypted
+                }
+            }
+
+            cursor += cmdSize
+        }
+
+        return .decrypted
+    }
+
+    nonisolated private static func readUInt32(_ data: Data, at offset: Int, swap: Bool) -> UInt32 {
+        let val = data.readUInt32LE(at: offset)
+        return swap ? val.byteSwapped : val
+    }
+
+    nonisolated private static func readUInt64(_ data: Data, at offset: Int, swap: Bool) -> UInt64 {
+        var val: UInt64 = 0
+        for i in 0..<8 {
+            val |= UInt64(data[offset + i]) << (i * 8)
+        }
+        return swap ? val.byteSwapped : val
     }
 }
 
@@ -364,9 +528,35 @@ private extension Data {
         (UInt32(self[offset + 2]) << 16) |
         (UInt32(self[offset + 3]) << 24)
     }
+
+    nonisolated func readUInt32BE(at offset: Int) -> UInt32 {
+        (UInt32(self[offset]) << 24) |
+        (UInt32(self[offset + 1]) << 16) |
+        (UInt32(self[offset + 2]) << 8) |
+        UInt32(self[offset + 3])
+    }
 }
 
-// MARK: - App Store Catalog Lookup (Delisted Detection)
+// MARK: - App Store Catalog Lookup (Delisted / Decrypted Detection)
+
+enum CatalogBadge: Equatable {
+    case delisted
+    case decrypted
+
+    var title: String {
+        switch self {
+        case .delisted: return "Delisted"
+        case .decrypted: return "Decrypted"
+        }
+    }
+
+    var foregroundColor: Color {
+        switch self {
+        case .delisted: return .pink
+        case .decrypted: return .teal
+        }
+    }
+}
 
 private struct ITunesLookupResponse: Sendable {
     let resultCount: Int
@@ -385,9 +575,9 @@ enum AppStoreCatalogClient {
     }()
 
     /// Queries the App Store lookup endpoint for `bundleId`.
-    /// Returns `true` if confirmed delisted (`resultCount == 0`), `false` if listed,
+    /// Returns `true` if not found in catalog (`resultCount == 0`), `false` if listed,
     /// or `nil` if offline, timed out, or unreachable after retries.
-    nonisolated static func isAppDelisted(
+    nonisolated static func isMissingFromCatalog(
         bundleId: String,
         maxRetries: Int = 2
     ) async -> Bool? {
@@ -438,9 +628,24 @@ enum AppStoreCatalogClient {
 
 // MARK: - App Preview Card & Detail Sheet
 
+private struct CatalogBadgePill: View {
+    let badge: CatalogBadge
+
+    var body: some View {
+        Text(badge.title)
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(badge.foregroundColor)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(badge.foregroundColor.opacity(0.14))
+            .clipShape(Capsule())
+    }
+}
+
 private struct IPAPreviewCard: View {
     let metadata: IPAMetadata
-    let isDelisted: Bool
+    let installedVersionText: String?
+    let catalogBadge: CatalogBadge?
     let installAction: InstallAction
     let isCheckingInstalled: Bool
     let isInstalling: Bool
@@ -476,14 +681,8 @@ private struct IPAPreviewCard: View {
                             .font(.headline)
                             .lineLimit(1)
 
-                        if isDelisted {
-                            Text("Delisted")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.pink)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color.pink.opacity(0.14))
-                                .clipShape(Capsule())
+                        if let catalogBadge {
+                            CatalogBadgePill(badge: catalogBadge)
                         }
                     }
 
@@ -496,8 +695,14 @@ private struct IPAPreviewCard: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
+                    
+                    if let installedVersionText {
+                        Text("Installed on device: \(installedVersionText)")
+                            .font(.caption2)
+                            .foregroundStyle(.blue)
+                            .lineLimit(1)
+                    }
                 }
-
                 Spacer(minLength: 4)
             }
             .contentShape(Rectangle())
@@ -532,7 +737,7 @@ private struct IPADetailSheet: View {
     let metadata: IPAMetadata
     let sourceFileName: String
     let installedVersionText: String?
-    let isDelisted: Bool
+    let catalogBadge: CatalogBadge?
     let installAction: InstallAction
     let isCheckingInstalled: Bool
     let isInstalling: Bool
@@ -599,14 +804,8 @@ private struct IPADetailSheet: View {
                                 .background(Color(.tertiarySystemFill))
                                 .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
 
-                            if isDelisted {
-                                Text("Delisted")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.pink)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3)
-                                    .background(Color.pink.opacity(0.14))
-                                    .clipShape(Capsule())
+                            if let catalogBadge {
+                                CatalogBadgePill(badge: catalogBadge)
                             }
                         }
                     }
@@ -681,6 +880,8 @@ private struct IPADetailSheet: View {
                         DetailInfoRow(label: "Compatibility", value: metadata.detailCompatibility)
                         Divider().padding(.leading, 14)
                         DetailInfoRow(label: "File Size", value: metadata.formattedFileSize)
+                        Divider().padding(.leading, 14)
+                        DetailInfoRow(label: "Binary Encryption", value: metadata.fairPlayStatus.displayLabel)
                         if let exec = metadata.executableName, !exec.isEmpty {
                             Divider().padding(.leading, 14)
                             DetailInfoRow(label: "Executable", value: exec)
@@ -1140,7 +1341,7 @@ struct ContentView: View {
                     metadata: metadata,
                     sourceFileName: vm.ipaURL?.lastPathComponent ?? "",
                     installedVersionText: vm.installedVersionSummary,
-                    isDelisted: vm.isAppDelisted,
+                    catalogBadge: vm.catalogBadge,
                     installAction: vm.installAction,
                     isCheckingInstalled: vm.isCheckingInstalled,
                     isInstalling: vm.isInstalling,
@@ -1242,7 +1443,8 @@ struct ContentView: View {
             } else if let metadata = vm.ipaMetadata {
                 IPAPreviewCard(
                     metadata: metadata,
-                    isDelisted: vm.isAppDelisted,
+                    installedVersionText: vm.installedVersionSummary,
+                    catalogBadge: vm.catalogBadge,
                     installAction: vm.installAction,
                     isCheckingInstalled: vm.isCheckingInstalled,
                     isInstalling: vm.isInstalling,
@@ -1298,7 +1500,7 @@ final class InstallViewModel: ObservableObject {
     @Published var isCheckingInstalled = false
     @Published var isInstalling = false
     @Published var isInstalled = false
-    @Published var isAppDelisted = false
+    @Published var catalogBadge: CatalogBadge?
     @Published var installAction: InstallAction = .install
     @Published var installedStatus: InstalledAppStatus?
     @Published var progress: Int32 = 0
@@ -1468,7 +1670,7 @@ final class InstallViewModel: ObservableObject {
         isParsingIpa = true
         ipaMetadata = nil
         installedStatus = nil
-        isAppDelisted = false
+        catalogBadge = nil
         installAction = .install
 
         Task {
@@ -1480,7 +1682,7 @@ final class InstallViewModel: ObservableObject {
                 guard self.ipaURL == url else { return }
                 self.ipaMetadata = parsed
                 self.isParsingIpa = false
-                self.appendLog("Parsed IPA: \(parsed.appName) (\(parsed.bundleIdentifier)) v\(parsed.formattedVersion) • \(parsed.formattedMinOS)")
+                self.appendLog("Parsed IPA: \(parsed.appName) (\(parsed.bundleIdentifier)) v\(parsed.formattedVersion) • \(parsed.formattedMinOS) • \(parsed.fairPlayStatus.displayLabel)")
                 self.checkInstalledStatusIfPossible(for: parsed)
                 self.checkAppStoreListingIfPossible(for: parsed)
             } catch {
@@ -1493,22 +1695,25 @@ final class InstallViewModel: ObservableObject {
 
     private func checkAppStoreListingIfPossible(for metadata: IPAMetadata) {
         delistedLookupTask?.cancel()
-        isAppDelisted = false
+        catalogBadge = nil
 
         let targetURL = ipaURL
         let bundleId = metadata.bundleIdentifier
         guard !bundleId.isEmpty, bundleId != "Unknown" else { return }
 
         delistedLookupTask = Task {
-            let delisted = await Task.detached(priority: .utility) {
-                await AppStoreCatalogClient.isAppDelisted(bundleId: bundleId)
+            let missingFromCatalog = await Task.detached(priority: .utility) {
+                await AppStoreCatalogClient.isMissingFromCatalog(bundleId: bundleId)
             }.value
 
             guard !Task.isCancelled, self.ipaURL == targetURL else { return }
-            if let delisted {
-                self.isAppDelisted = delisted
-                if delisted {
-                    self.appendLog("App Store lookup: no listing found for \(bundleId) (Delisted).")
+            if let missingFromCatalog {
+                if missingFromCatalog {
+                    let badge: CatalogBadge = (metadata.fairPlayStatus == .decrypted) ? .decrypted : .delisted
+                    self.catalogBadge = badge
+                    self.appendLog("App Store lookup: no listing found for \(bundleId) → \(badge.title).")
+                } else {
+                    self.catalogBadge = nil
                 }
             }
         }
@@ -1628,7 +1833,7 @@ final class InstallViewModel: ObservableObject {
         ipaURL = nil
         ipaMetadata = nil
         installedStatus = nil
-        isAppDelisted = false
+        catalogBadge = nil
         installAction = .install
         isParsingIpa = false
         isCheckingInstalled = false
