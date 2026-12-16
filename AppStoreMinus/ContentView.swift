@@ -423,6 +423,12 @@ private struct IPAPreviewCard: View {
     let metadata: IPAMetadata
     let installedVersionText: String?
     let isDelisted: Bool
+    let installAction: InstallAction
+    let isCheckingInstalled: Bool
+    let isInstalling: Bool
+    let isInstalled: Bool
+    let canInstall: Bool
+    let onInstall: () -> Void
 
     var body: some View {
         HStack(spacing: 12) {
@@ -483,7 +489,24 @@ private struct IPAPreviewCard: View {
                 }
             }
 
-            Spacer(minLength: 0)
+            Spacer(minLength: 8)
+
+            Button(action: onInstall) {
+                if isInstalling || isCheckingInstalled {
+                    ProgressView()
+                        .controlSize(.small)
+                        .frame(minWidth: 64)
+                } else if isInstalled {
+                    Text("Installed")
+                        .font(.subheadline.weight(.semibold))
+                } else {
+                    Text(installAction.buttonTitle)
+                        .font(.subheadline.weight(.semibold))
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(isInstalled ? .green : .accentColor)
+            .disabled(!canInstall || isInstalling || isCheckingInstalled || isInstalled)
         }
         .padding(12)
         .background(Color(.secondarySystemBackground))
@@ -501,19 +524,10 @@ enum InstallAction: Equatable {
 
     var buttonTitle: String {
         switch self {
-        case .install: return "Install IPA"
+        case .install: return "Install"
         case .update: return "Update"
         case .downgrade: return "Downgrade"
         case .reinstall: return "Reinstall"
-        }
-    }
-
-    var systemImage: String? {
-        switch self {
-        case .install: return nil
-        case .update: return "arrow.up.circle.fill"
-        case .downgrade: return "arrow.down.circle.fill"
-        case .reinstall: return "arrow.clockwise.circle.fill"
         }
     }
 }
@@ -561,9 +575,9 @@ enum PairingKind {
 
     var statusText: String {
         switch self {
-        case .none: return "No remote pairing file"
-        case .remote: return "Remote pairing file loaded"
-        case .lockdown: return "Lockdown pairing unsupported"
+        case .none: return "No Remote Pairing file"
+        case .remote: return "Remote Pairing file loaded"
+        case .lockdown: return "Lockdown Pairing unsupported"
         }
     }
 
@@ -786,7 +800,7 @@ struct ContentView: View {
             .buttonStyle(.bordered)
             .padding(.horizontal)
 
-            // Parsed IPA metadata preview
+            // Parsed IPA metadata preview with trailing action button
             if vm.isParsingIpa {
                 HStack(spacing: 8) {
                     ProgressView()
@@ -799,38 +813,18 @@ struct ContentView: View {
                 IPAPreviewCard(
                     metadata: metadata,
                     installedVersionText: vm.installedVersionSummary,
-                    isDelisted: vm.isAppDelisted
+                    isDelisted: vm.isAppDelisted,
+                    installAction: vm.installAction,
+                    isCheckingInstalled: vm.isCheckingInstalled,
+                    isInstalling: vm.isInstalling,
+                    isInstalled: vm.isInstalled,
+                    canInstall: vm.canInstall,
+                    onInstall: {
+                        Task { await vm.install() }
+                    }
                 )
                 .padding(.horizontal)
             }
-
-            // Install / Update / Downgrade / Reinstall button
-            Button {
-                Task { await vm.install() }
-            } label: {
-                if vm.isInstalling || vm.isCheckingInstalled {
-                    HStack(spacing: 8) {
-                        ProgressView()
-                        if vm.isCheckingInstalled {
-                            Text("Checking installed version…")
-                        }
-                    }
-                    .frame(maxWidth: .infinity)
-                } else if vm.isInstalled {
-                    Label("Installed", systemImage: "checkmark.circle.fill")
-                        .frame(maxWidth: .infinity)
-                } else if let icon = vm.installAction.systemImage {
-                    Label(vm.installAction.buttonTitle, systemImage: icon)
-                        .frame(maxWidth: .infinity)
-                } else {
-                    Text(vm.installAction.buttonTitle)
-                        .frame(maxWidth: .infinity)
-                }
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(vm.isInstalled ? .green : .accentColor)
-            .disabled(!vm.canInstall || vm.isInstalling || vm.isCheckingInstalled || vm.isInstalled)
-            .padding(.horizontal)
 
             // Progress
             if vm.isInstalling || vm.progress > 0 {
