@@ -67,6 +67,38 @@ struct IPAMetadata: @unchecked Sendable {
     }
 }
 
+// MARK: - Library Models
+
+struct LibraryAppItem: Identifiable, Codable, Equatable, Sendable {
+    let id: UUID
+    let appName: String
+    let bundleIdentifier: String
+    let version: String
+    let buildNumber: String
+    let minimumOSVersion: String
+    let compatibility: String
+    let fileSizeBytes: Int64
+    let fairPlayLabel: String
+    let storedFileName: String
+    let iconFileName: String?
+    let importedAt: Date
+
+    var formattedFileSize: String {
+        ByteCountFormatter.string(fromByteCount: fileSizeBytes, countStyle: .file)
+    }
+
+    var formattedVersion: String {
+        if buildNumber.isEmpty || buildNumber == version {
+            return version
+        }
+        return "\(version) (\(buildNumber))"
+    }
+
+    var formattedMinOS: String {
+        minimumOSVersion.isEmpty ? "Unknown" : "iOS \(minimumOSVersion)+"
+    }
+}
+
 enum IPAParserError: LocalizedError {
     case unreadableFile
     case invalidZip
@@ -694,6 +726,83 @@ private struct ExpandableStatusPill: View {
     }
 }
 
+private struct LibraryAppRow: View {
+    let item: LibraryAppItem
+    let icon: UIImage?
+    let installedVersionText: String?
+    let installAction: InstallAction
+    let isChecking: Bool
+    let isInstalling: Bool
+    let isInstalled: Bool
+    let canInstall: Bool
+    let onInstall: () -> Void
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Group {
+                if let icon {
+                    Image(uiImage: icon)
+                        .resizable()
+                        .scaledToFill()
+                } else {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color.secondary.opacity(0.2))
+                        .overlay(
+                            Text(String(item.appName.prefix(1)).uppercased())
+                                .font(.headline)
+                                .foregroundStyle(.secondary)
+                        )
+                }
+            }
+            .frame(width: 48, height: 48)
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(item.appName)
+                    .font(.headline)
+                    .lineLimit(1)
+
+                Text("\(item.bundleIdentifier) • v\(item.formattedVersion)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+
+                Text("\(item.formattedFileSize) • \(item.compatibility) • \(item.formattedMinOS)")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+
+                if let installedVersionText {
+                    Text("Installed on device: \(installedVersionText)")
+                        .font(.caption2)
+                        .foregroundStyle(.blue)
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            Button(action: onInstall) {
+                if isInstalling || isChecking {
+                    ProgressView()
+                        .controlSize(.small)
+                        .frame(minWidth: 64)
+                } else if isInstalled {
+                    Text("Installed")
+                        .font(.subheadline.weight(.semibold))
+                } else {
+                    Text(installAction.buttonTitle)
+                        .font(.subheadline.weight(.semibold))
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(isInstalled ? .green : .accentColor)
+            .disabled(!canInstall || isInstalling || isChecking || isInstalled)
+        }
+        .padding(.vertical, 4)
+    }
+}
+
 private struct IPAPreviewCard: View {
     let metadata: IPAMetadata
     let installedVersionText: String?
@@ -1262,6 +1371,7 @@ enum VpnTunnelMonitor {
 private enum ActiveImporter: String, Identifiable {
     case pairing
     case ipa
+    case libraryIpa
 
     var id: Self { self }
 
@@ -1280,7 +1390,7 @@ private enum ActiveImporter: String, Identifiable {
             Self.appendUnique(.propertyList, to: &types)
             Self.appendUnique(.xmlPropertyList, to: &types)
             return types
-        case .ipa:
+        case .ipa, .libraryIpa:
             // Strict IPA types only; avoid .data fallback which would un-grey all files.
             var types: [UTType] = []
             Self.appendUnique(UTType(filenameExtension: "ipa"), to: &types)
@@ -1390,6 +1500,8 @@ struct ContentView: View {
                             vm.handlePairingImport(result)
                         case .ipa:
                             vm.handleIpaImport(result)
+                        case .libraryIpa:
+                            vm.handleLibraryIpaImport(result)
                         }
                     }
                 }
@@ -1530,9 +1642,12 @@ struct ContentView: View {
     private var appsTab: some View {
         if #available(iOS 16, *) {
             NavigationStack {
-                Color.clear
+                appsContent
                     .navigationTitle("Apps")
                     .toolbar {
+                        ToolbarItem(placement: .topBarLeading) {
+                            appsImportButton
+                        }
                         ToolbarItemGroup(placement: .topBarTrailing) {
                             HStack(spacing: 6) {
                                 appsPairingStatusButton
@@ -1543,9 +1658,12 @@ struct ContentView: View {
             }
         } else {
             NavigationView {
-                Color.clear
+                appsContent
                     .navigationTitle("Apps")
                     .toolbar {
+                        ToolbarItem(placement: .navigationBarLeading) {
+                            appsImportButton
+                        }
                         ToolbarItemGroup(placement: .navigationBarTrailing) {
                             HStack(spacing: 6) {
                                 appsPairingStatusButton
@@ -1555,6 +1673,184 @@ struct ContentView: View {
                     }
             }
             .navigationViewStyle(.stack)
+        }
+    }
+
+    private var appsImportButton: some View {
+        Button {
+            vm.logEvent("Tap Apps (+) -> presenting library IPA picker")
+            activeImporter = .libraryIpa
+        } label: {
+            Image(systemName: "plus")
+                .font(.subheadline.weight(.semibold))
+                .frame(width: 28, height: 28)
+        }
+        .buttonStyle(.plain)
+        .disabled(vm.isImportingToLibrary || vm.libraryInstallingId != nil)
+        .accessibilityLabel("Import IPA to Apps library")
+    }
+
+    @ViewBuilder
+    private var appsContent: some View {
+        if vm.importedApps.isEmpty && !vm.isImportingToLibrary {
+            VStack(spacing: 16) {
+                Image(systemName: "square.stack.3d.up")
+                    .font(.system(size: 44))
+                    .foregroundStyle(.secondary)
+
+                Text("No Apps Imported")
+                    .font(.title3.weight(.semibold))
+
+                Text("Import .ipa files to build your local app library.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 32)
+
+                Button {
+                    vm.logEvent("Tap empty state Import IPA -> presenting library IPA picker")
+                    activeImporter = .libraryIpa
+                } label: {
+                    Label("Import IPA", systemImage: "plus")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .padding(.top, 4)
+
+                if let error = vm.libraryImportError {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 24)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color(.systemGroupedBackground))
+        } else {
+            List {
+                if vm.isImportingToLibrary {
+                    Section {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text("Importing and parsing IPA…")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+
+                if vm.libraryInstallingId != nil || vm.libraryInstallProgress > 0 {
+                    Section {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text(vm.libraryInstallingId != nil ? "Installing from library…" : "Install progress")
+                                    .font(.caption.weight(.medium))
+                                Spacer()
+                                Text("\(vm.libraryInstallProgress)%")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            ProgressView(value: Double(vm.libraryInstallProgress), total: 100)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+
+                if let message = vm.libraryImportMessage {
+                    Section {
+                        HStack(spacing: 8) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(.green)
+                            Text(message)
+                                .font(.caption)
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            Button {
+                                vm.libraryImportMessage = nil
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                if let error = vm.libraryImportError {
+                    Section {
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.red)
+                            Text(error)
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                            Spacer()
+                            Button {
+                                vm.libraryImportError = nil
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                Section {
+                    ForEach(vm.importedApps) { item in
+                        LibraryAppRow(
+                            item: item,
+                            icon: vm.libraryIcon(for: item),
+                            installedVersionText: vm.libraryInstalledVersionSummary(for: item),
+                            installAction: vm.libraryInstallActions[item.id] ?? .install,
+                            isChecking: vm.libraryCheckingIds.contains(item.id),
+                            isInstalling: vm.libraryInstallingId == item.id,
+                            isInstalled: vm.libraryInstalledIds.contains(item.id),
+                            canInstall: vm.canInstallLibraryItem(item),
+                            onInstall: {
+                                Task { await vm.installLibraryApp(item) }
+                            }
+                        )
+                    }
+                    .onDelete { offsets in
+                        vm.removeLibraryApps(at: offsets)
+                    }
+                } header: {
+                    Text("\(vm.importedApps.count) \(vm.importedApps.count == 1 ? "App" : "Apps")")
+                } footer: {
+                    if !vm.pairingKind.allowsInstall {
+                        Text("Import a Remote Pairing file in Settings to install apps from your library.")
+                    }
+                }
+
+                if !vm.libraryInstallLog.isEmpty {
+                    Section {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text("Install Log")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                if vm.libraryInstallingId == nil {
+                                    Button("Clear") {
+                                        vm.libraryInstallLog = ""
+                                    }
+                                    .font(.caption2)
+                                }
+                            }
+                            Text(vm.libraryInstallLog)
+                                .font(.system(.caption2, design: .monospaced))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .textSelection(.enabled)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+            }
         }
     }
 
@@ -1680,15 +1976,9 @@ struct ContentView: View {
         Button {
             vm.refreshVpnStatus(reason: "tap")
         } label: {
-            // HStack(spacing: 6) {
             Image(systemName: vm.vpnStatus.systemImage)
                 .font(.body)
                 .foregroundStyle(vm.vpnStatus.tintColor)
-            // Text(vm.vpnStatus.shortText)
-            //     .font(.caption.weight(.medium))
-            //     .lineLimit(1)
-            //     .fixedSize(horizontal: true, vertical: false)
-            // }
                 .padding(.horizontal, 6)
                 .padding(.vertical, 4)
                 .clipShape(Capsule())
@@ -1713,7 +2003,7 @@ struct ContentView: View {
                 isExpanded: isPairingExpanded,
                 iconSize: 20,
                 iconFont: .subheadline.weight(.semibold),
-                textFont: .subheadline.weight(.medium),
+                textFont: .caption.weight(.medium),
                 horizontalPaddingCollapsed: 10,
                 horizontalPaddingExpanded: 12,
                 verticalPadding: 7,
@@ -1741,7 +2031,7 @@ struct ContentView: View {
                 isExpanded: isVpnExpanded,
                 iconSize: 20,
                 iconFont: .subheadline.weight(.semibold),
-                textFont: .subheadline.weight(.medium),
+                textFont: .caption.weight(.medium),
                 horizontalPaddingCollapsed: 10,
                 horizontalPaddingExpanded: 12,
                 verticalPadding: 7,
@@ -1854,11 +2144,25 @@ final class InstallViewModel: ObservableObject {
     @Published var progress: Int32 = 0
     @Published var log = "Ready.\n"
 
+    // Library (Apps tab)
+    @Published var importedApps: [LibraryAppItem] = []
+    @Published var isImportingToLibrary = false
+    @Published var libraryImportMessage: String?
+    @Published var libraryImportError: String?
+    @Published var libraryInstalledStatuses: [UUID: InstalledAppStatus] = [:]
+    @Published var libraryInstallActions: [UUID: InstallAction] = [:]
+    @Published var libraryCheckingIds: Set<UUID> = []
+    @Published var libraryInstallingId: UUID?
+    @Published var libraryInstalledIds: Set<UUID> = []
+    @Published var libraryInstallProgress: Int32 = 0
+    @Published var libraryInstallLog = ""
+
     private var pairingURL: URL?
     private var hasActiveIpaSecurityScope = false
     private var delistedLookupTask: Task<Void, Never>?
     private var vpnPollTask: Task<Void, Never>?
     private var vpnBackgroundLoopTask: Task<Void, Never>?
+    private var libraryIconsCache: [UUID: UIImage] = [:]
 
     var hasPairingFile: Bool {
         pairingKind != .none || pairingURL != nil
@@ -1878,6 +2182,20 @@ final class InstallViewModel: ObservableObject {
         return "v\(status.short_version) (\(status.build_version))"
     }
 
+    func libraryInstalledVersionSummary(for item: LibraryAppItem) -> String? {
+        guard let status = libraryInstalledStatuses[item.id], status.installed, !status.short_version.isEmpty else {
+            return nil
+        }
+        if status.build_version.isEmpty || status.build_version == status.short_version {
+            return "v\(status.short_version)"
+        }
+        return "v\(status.short_version) (\(status.build_version))"
+    }
+
+    func canInstallLibraryItem(_ item: LibraryAppItem) -> Bool {
+        pairingKind.allowsInstall && libraryInstallingId == nil && !libraryInstalledIds.contains(item.id)
+    }
+
     init() {
         if let url = Self.persistedPairingURL(), FileManager.default.fileExists(atPath: url.path) {
             pairingURL = url
@@ -1887,8 +2205,10 @@ final class InstallViewModel: ObservableObject {
             appendLog("No saved pairing file on launch.")
         }
 
+        loadLibraryIndex()
         startBackgroundVpnPolling()
         refreshVpnStatus(reason: "launch")
+        refreshLibraryInstalledStatuses()
     }
 
     deinit {
@@ -1918,8 +2238,11 @@ final class InstallViewModel: ObservableObject {
                 self.vpnStatus = nextStatus
                 self.appendLog("VPN status (\(reason)) → \(active ? "active" : "inactive")")
 
-                if active && previous != .active, let metadata = self.ipaMetadata {
-                    self.checkInstalledStatusIfPossible(for: metadata)
+                if active && previous != .active {
+                    if let metadata = self.ipaMetadata {
+                        self.checkInstalledStatusIfPossible(for: metadata)
+                    }
+                    self.refreshLibraryInstalledStatuses()
                 }
             }
         }
@@ -1939,8 +2262,11 @@ final class InstallViewModel: ObservableObject {
                 if self.vpnStatus != nextStatus {
                     let previous = self.vpnStatus
                     self.vpnStatus = nextStatus
-                    if active && previous != .active, let metadata = self.ipaMetadata {
-                        self.checkInstalledStatusIfPossible(for: metadata)
+                    if active && previous != .active {
+                        if let metadata = self.ipaMetadata {
+                            self.checkInstalledStatusIfPossible(for: metadata)
+                        }
+                        self.refreshLibraryInstalledStatuses()
                     }
                 }
             }
@@ -1964,6 +2290,8 @@ final class InstallViewModel: ObservableObject {
         pairingKind = .none
         installAction = .install
         installedStatus = nil
+        libraryInstalledStatuses.removeAll()
+        libraryInstallActions.removeAll()
         appendLog("Pairing cleared → No Pairing File Loaded")
     }
 
@@ -2010,6 +2338,7 @@ final class InstallViewModel: ObservableObject {
                 if let metadata = ipaMetadata {
                     checkInstalledStatusIfPossible(for: metadata)
                 }
+                refreshLibraryInstalledStatuses()
             } catch {
                 let nsErr = error as NSError
                 appendLog("Failed to import pairing: \(nsErr.localizedDescription) (domain=\(nsErr.domain) code=\(nsErr.code))")
@@ -2057,6 +2386,304 @@ final class InstallViewModel: ObservableObject {
             appendLog("IPA import failed/cancelled: \(nsErr.localizedDescription) (domain=\(nsErr.domain) code=\(nsErr.code))")
         }
     }
+
+    // MARK: - Apps Tab Library Import & Install
+
+    func handleLibraryIpaImport(_ result: Result<[URL], Error>) {
+        libraryImportMessage = nil
+        libraryImportError = nil
+
+        switch result {
+        case .success(let urls):
+            guard let src = urls.first else { return }
+            guard src.pathExtension.lowercased() == "ipa" else {
+                libraryImportError = "Please select a valid .ipa file."
+                appendLog("Library rejected non-IPA file: \(src.lastPathComponent)")
+                return
+            }
+
+            isImportingToLibrary = true
+            let itemId = UUID()
+            let storedFileName = "\(itemId.uuidString).ipa"
+            let sourceURL = src
+
+            Task {
+                do {
+                    let (destURL, parsed) = try await Task.detached(priority: .userInitiated) { () -> (URL, IPAMetadata) in
+                        let scoped = sourceURL.startAccessingSecurityScopedResource()
+                        defer {
+                            if scoped {
+                                sourceURL.stopAccessingSecurityScopedResource()
+                            }
+                        }
+
+                        guard Self.isReadableFile(at: sourceURL) else {
+                            throw IPAParserError.unreadableFile
+                        }
+
+                        let libraryDir = try Self.libraryDir()
+                        let dest = libraryDir.appendingPathComponent(storedFileName)
+                        let fm = FileManager.default
+                        if fm.fileExists(atPath: dest.path) {
+                            try fm.removeItem(at: dest)
+                        }
+                        try fm.copyItem(at: sourceURL, to: dest)
+
+                        do {
+                            let metadata = try IPAParser.parse(ipaURL: dest, alreadyScoped: true)
+                            return (dest, metadata)
+                        } catch {
+                            try? fm.removeItem(at: dest)
+                            throw error
+                        }
+                    }.value
+
+                    var iconFileName: String?
+                    if let icon = parsed.icon, let pngData = icon.pngData() {
+                        let iconsDir = try Self.libraryIconsDir()
+                        let name = "\(itemId.uuidString).png"
+                        let iconURL = iconsDir.appendingPathComponent(name)
+                        try? pngData.write(to: iconURL, options: .atomic)
+                        iconFileName = name
+                        libraryIconsCache[itemId] = icon
+                    }
+
+                    let newItem = LibraryAppItem(
+                        id: itemId,
+                        appName: parsed.appName,
+                        bundleIdentifier: parsed.bundleIdentifier,
+                        version: parsed.version,
+                        buildNumber: parsed.buildNumber,
+                        minimumOSVersion: parsed.minimumOSVersion,
+                        compatibility: parsed.compatibility,
+                        fileSizeBytes: parsed.fileSizeBytes,
+                        fairPlayLabel: parsed.fairPlayStatus.displayLabel,
+                        storedFileName: destURL.lastPathComponent,
+                        iconFileName: iconFileName,
+                        importedAt: Date()
+                    )
+
+                    importedApps.insert(newItem, at: 0)
+                    saveLibraryIndex()
+                    isImportingToLibrary = false
+                    libraryImportMessage = "Imported \(newItem.appName) \(newItem.formattedVersion)"
+                    appendLog("Library imported: \(newItem.appName) (\(newItem.bundleIdentifier)) v\(newItem.formattedVersion)")
+                    refreshLibraryInstalledStatus(for: newItem)
+                } catch {
+                    isImportingToLibrary = false
+                    libraryImportError = error.localizedDescription
+                    appendLog("Library import failed: \(error.localizedDescription)")
+                }
+            }
+
+        case .failure(let err):
+            if err is CancellationError {
+                return
+            }
+            let nsErr = err as NSError
+            libraryImportError = nsErr.localizedDescription
+            appendLog("Library import failed: \(nsErr.localizedDescription)")
+        }
+    }
+
+    func refreshLibraryInstalledStatuses() {
+        guard pairingKind.allowsInstall, pairingURL?.path != nil else {
+            libraryCheckingIds.removeAll()
+            return
+        }
+        for item in importedApps {
+            refreshLibraryInstalledStatus(for: item)
+        }
+    }
+
+    func refreshLibraryInstalledStatus(for item: LibraryAppItem) {
+        guard pairingKind.allowsInstall,
+              let pairingPath = pairingURL?.path,
+              !item.bundleIdentifier.isEmpty,
+              item.bundleIdentifier != "Unknown"
+        else {
+            return
+        }
+
+        let itemId = item.id
+        let bundleId = item.bundleIdentifier
+        let ipaVersion = item.version
+        let ipaBuild = item.buildNumber
+        libraryCheckingIds.insert(itemId)
+
+        Task {
+            let status = await Task.detached(priority: .userInitiated) {
+                RustBridge.checkInstalledApp(pairingPath: pairingPath, bundleId: bundleId)
+            }.value
+
+            libraryCheckingIds.remove(itemId)
+            guard importedApps.contains(where: { $0.id == itemId }) else { return }
+
+            if let status {
+                libraryInstalledStatuses[itemId] = status
+                libraryInstallActions[itemId] = resolveInstallAction(
+                    ipaVersion: ipaVersion,
+                    ipaBuild: ipaBuild,
+                    installed: status
+                )
+            } else {
+                libraryInstallActions[itemId] = .install
+            }
+        }
+    }
+
+    func installLibraryApp(_ item: LibraryAppItem) async {
+        libraryImportError = nil
+        libraryImportMessage = nil
+
+        guard pairingKind.allowsInstall, let pairing = pairingURL else {
+            let msg = "Cannot install \(item.appName): Remote Pairing is required."
+            libraryImportError = msg
+            appendLibraryInstallLog(msg)
+            appendLog(msg)
+            return
+        }
+
+        guard libraryInstallingId == nil else { return }
+
+        let ipaFileURL: URL
+        do {
+            ipaFileURL = try Self.libraryDir().appendingPathComponent(item.storedFileName)
+        } catch {
+            let msg = "Failed to resolve library IPA path: \(error.localizedDescription)"
+            libraryImportError = msg
+            appendLibraryInstallLog(msg)
+            appendLog(msg)
+            return
+        }
+
+        guard Self.isReadableFile(at: ipaFileURL) else {
+            let msg = "Stored IPA for \(item.appName) is missing or unreadable."
+            libraryImportError = msg
+            appendLibraryInstallLog(msg)
+            appendLog(msg)
+            return
+        }
+
+        let action = libraryInstallActions[item.id] ?? .install
+        libraryInstallingId = item.id
+        libraryInstalledIds.remove(item.id)
+        libraryInstallProgress = 0
+        libraryInstallLog = ""
+
+        let startLine = "Starting \(action.buttonTitle.lowercased()) for \(item.appName) (\(item.bundleIdentifier))…"
+        appendLibraryInstallLog(startLine)
+        appendLog(startLine)
+
+        let pairingPath = pairing.path
+        let ipaPath = ipaFileURL.path
+        let viewModel = self
+
+        let code: Int32 = await withCheckedContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let result = RustBridge.install(
+                    pairingPath: pairingPath,
+                    ipaPath: ipaPath
+                ) { pct, msg in
+                    Task { @MainActor in
+                        viewModel.libraryInstallProgress = pct
+                        if let msg, !msg.isEmpty {
+                            viewModel.appendLibraryInstallLog(msg)
+                            viewModel.appendLog(msg)
+                        }
+                    }
+                }
+                cont.resume(returning: result)
+            }
+        }
+
+        libraryInstallingId = nil
+        if code == 0 {
+            libraryInstalledIds.insert(item.id)
+            libraryInstallProgress = 100
+            let doneLine = "Installed \(item.appName) \(item.formattedVersion) successfully."
+            libraryImportMessage = doneLine
+            appendLibraryInstallLog(doneLine)
+            appendLog("Success.")
+            refreshLibraryInstalledStatus(for: item)
+        } else {
+            let failLine = "Install failed for \(item.appName) with code \(code)."
+            libraryImportError = failLine
+            appendLibraryInstallLog(failLine)
+            appendLog("Failed with code \(code).")
+        }
+    }
+
+    private func appendLibraryInstallLog(_ line: String) {
+        libraryInstallLog += line + "\n"
+    }
+
+    func libraryIcon(for item: LibraryAppItem) -> UIImage? {
+        if let cached = libraryIconsCache[item.id] {
+            return cached
+        }
+        guard let iconFileName = item.iconFileName,
+              let iconsDir = try? Self.libraryIconsDir()
+        else {
+            return nil
+        }
+        let iconURL = iconsDir.appendingPathComponent(iconFileName)
+        guard let data = try? Data(contentsOf: iconURL),
+              let image = UIImage(data: data)
+        else {
+            return nil
+        }
+        libraryIconsCache[item.id] = image
+        return image
+    }
+
+    func removeLibraryApps(at offsets: IndexSet) {
+        let fm = FileManager.default
+        let libraryDir = try? Self.libraryDir()
+        let iconsDir = try? Self.libraryIconsDir()
+
+        for index in offsets {
+            guard importedApps.indices.contains(index) else { continue }
+            let item = importedApps[index]
+            if let libraryDir {
+                let ipaURL = libraryDir.appendingPathComponent(item.storedFileName)
+                try? fm.removeItem(at: ipaURL)
+            }
+            if let iconFileName = item.iconFileName, let iconsDir {
+                let iconURL = iconsDir.appendingPathComponent(iconFileName)
+                try? fm.removeItem(at: iconURL)
+            }
+            libraryIconsCache.removeValue(forKey: item.id)
+            libraryInstalledStatuses.removeValue(forKey: item.id)
+            libraryInstallActions.removeValue(forKey: item.id)
+            libraryInstalledIds.remove(item.id)
+        }
+
+        importedApps.remove(atOffsets: offsets)
+        saveLibraryIndex()
+    }
+
+    private func loadLibraryIndex() {
+        guard let indexURL = try? Self.libraryIndexURL(),
+              FileManager.default.fileExists(atPath: indexURL.path),
+              let data = try? Data(contentsOf: indexURL),
+              let decoded = try? JSONDecoder().decode([LibraryAppItem].self, from: data)
+        else {
+            return
+        }
+        importedApps = decoded
+    }
+
+    private func saveLibraryIndex() {
+        guard let indexURL = try? Self.libraryIndexURL(),
+              let data = try? JSONEncoder().encode(importedApps)
+        else {
+            return
+        }
+        try? data.write(to: indexURL, options: .atomic)
+    }
+
+    // MARK: - Existing Install Tab Logic
 
     private func parseSelectedIpa(at url: URL, alreadyScoped: Bool) {
         isParsingIpa = true
@@ -2232,7 +2859,7 @@ final class InstallViewModel: ObservableObject {
         isInstalled = false
     }
 
-    private static func isReadableFile(at url: URL) -> Bool {
+    nonisolated private static func isReadableFile(at url: URL) -> Bool {
         let fm = FileManager.default
         guard fm.fileExists(atPath: url.path), fm.isReadableFile(atPath: url.path) else {
             return false
@@ -2249,7 +2876,7 @@ final class InstallViewModel: ObservableObject {
         log += line + "\n"
     }
 
-    private static func appSupportDir() throws -> URL {
+    nonisolated private static func appSupportDir() throws -> URL {
         let fm = FileManager.default
         let url = try fm.url(
             for: .applicationSupportDirectory,
@@ -2262,7 +2889,23 @@ final class InstallViewModel: ObservableObject {
         return dir
     }
 
-    private static func persistedPairingURL() -> URL? {
+    nonisolated private static func libraryDir() throws -> URL {
+        let dir = try appSupportDir().appendingPathComponent("Library", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    nonisolated private static func libraryIconsDir() throws -> URL {
+        let dir = try libraryDir().appendingPathComponent("Icons", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    nonisolated private static func libraryIndexURL() throws -> URL {
+        try libraryDir().appendingPathComponent("library.json")
+    }
+
+    nonisolated private static func persistedPairingURL() -> URL? {
         try? appSupportDir().appendingPathComponent("device.mobiledevicepairing")
     }
 
