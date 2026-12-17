@@ -1075,7 +1075,7 @@ enum VpnTunnelStatus: Equatable {
     var shortText: String {
         switch self {
         case .checking:
-            return "Checking VPN"
+            return "Checking"
         case .active:
             return "VPN Active"
         case .inactive:
@@ -1280,40 +1280,38 @@ private struct DocumentPickerRepresentable: UIViewControllerRepresentable {
 
 // MARK: - Main view
 
+private enum AppTab: Hashable {
+    case install
+    case apps
+    case settings
+}
+
 struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var vm = InstallViewModel()
+    @State private var selectedTab: AppTab = .install
     @State private var activeImporter: ActiveImporter?
     @State private var showingDetailSheet = false
 
     var body: some View {
-        Group {
-            if #available(iOS 16, *) {
-                NavigationStack {
-                    mainContent
-                        .toolbar {
-                            ToolbarItemGroup(placement: .topBarTrailing) {
-                                HStack(spacing: 6) {
-                                    pairingStatusButton
-                                    vpnStatusButton
-                                }
-                            }
-                        }
+        TabView(selection: $selectedTab) {
+            installTab
+                .tabItem {
+                    Label("Install", systemImage: "square.and.arrow.down.fill")
                 }
-            } else {
-                NavigationView {
-                    mainContent
-                        .toolbar {
-                            ToolbarItemGroup(placement: .navigationBarTrailing) {
-                                HStack(spacing: 6) {
-                                    pairingStatusButton
-                                    vpnStatusButton
-                                }
-                            }
-                        }
+                .tag(AppTab.install)
+
+            appsTab
+                .tabItem {
+                    Label("Apps", systemImage: "square.stack.3d.up.fill")
                 }
-                .navigationViewStyle(.stack)
-            }
+                .tag(AppTab.apps)
+
+            settingsTab
+                .tabItem {
+                    Label("Settings", systemImage: "gearshape.fill")
+                }
+                .tag(AppTab.settings)
         }
         .onChange(of: scenePhase) { newPhase in
             if newPhase == .active {
@@ -1369,6 +1367,70 @@ struct ContentView: View {
             }
         }
     }
+
+    @ViewBuilder
+    private var installTab: some View {
+        if #available(iOS 16, *) {
+            NavigationStack {
+                mainContent
+                    .navigationTitle("Install")
+                    .toolbar {
+                        ToolbarItemGroup(placement: .topBarTrailing) {
+                            HStack(spacing: 6) {
+                                pairingStatusButton
+                                vpnStatusButton
+                            }
+                        }
+                    }
+            }
+        } else {
+            NavigationView {
+                mainContent
+                    .navigationTitle("Install")
+                    .toolbar {
+                        ToolbarItemGroup(placement: .navigationBarTrailing) {
+                            HStack(spacing: 6) {
+                                pairingStatusButton
+                                vpnStatusButton
+                            }
+                        }
+                    }
+            }
+            .navigationViewStyle(.stack)
+        }
+    }
+
+    @ViewBuilder
+    private var appsTab: some View {
+        if #available(iOS 16, *) {
+            NavigationStack {
+                Color.clear
+                    .navigationTitle("Apps")
+            }
+        } else {
+            NavigationView {
+                Color.clear
+                    .navigationTitle("Apps")
+            }
+            .navigationViewStyle(.stack)
+        }
+    }
+
+    @ViewBuilder
+    private var settingsTab: some View {
+        if #available(iOS 16, *) {
+            NavigationStack {
+                Color.clear
+                    .navigationTitle("Settings")
+            }
+        } else {
+            NavigationView {
+                Color.clear
+                    .navigationTitle("Settings")
+            }
+            .navigationViewStyle(.stack)
+        }
+    }
     
     private var pairingStatusButton: some View {
         Button {
@@ -1415,89 +1477,85 @@ struct ContentView: View {
 
     @ViewBuilder
     private var mainContent: some View {
-        VStack(spacing: 20) {
-            
-            // VPN reminder
-            Label(
-                "LocalDevVPN (or SideStore VPN) must be active before installing",
-                systemImage: "network"
-            )
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .padding(.horizontal)
-            .multilineTextAlignment(.leading)
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            Divider()
-
-            // IPA selection
-            Button {
-                vm.logEvent("Tap ipa -> presenting sheet")
-                activeImporter = .ipa
-            } label: {
+        ScrollView {
+            VStack(spacing: 20) {
+                // VPN reminder
                 Label(
-                    vm.ipaURL.map { $0.lastPathComponent } ?? "Select .ipa File",
-                    systemImage: "doc.badge.plus"
+                    "LocalDevVPN (or SideStore VPN) must be active before installing",
+                    systemImage: "network"
                 )
-                .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.bordered)
-            .padding(.horizontal)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal)
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
 
-            // Parsed IPA metadata preview with trailing action button
-            if vm.isParsingIpa {
-                HStack(spacing: 8) {
-                    ProgressView()
-                    Text("Reading IPA metadata…")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                // IPA selection
+                Button {
+                    vm.logEvent("Tap ipa -> presenting sheet")
+                    activeImporter = .ipa
+                } label: {
+                    Label(
+                        vm.ipaURL.map { $0.lastPathComponent } ?? "Select IPA File",
+                        systemImage: "doc.badge.plus"
+                    )
+                    .frame(maxWidth: .infinity)
                 }
+                .buttonStyle(.bordered)
                 .padding(.horizontal)
-            } else if let metadata = vm.ipaMetadata {
-                IPAPreviewCard(
-                    metadata: metadata,
-                    installedVersionText: vm.installedVersionSummary,
-                    catalogBadge: vm.catalogBadge,
-                    installAction: vm.installAction,
-                    isCheckingInstalled: vm.isCheckingInstalled,
-                    isInstalling: vm.isInstalling,
-                    isInstalled: vm.isInstalled,
-                    canInstall: vm.canInstall,
-                    onTapCard: {
-                        showingDetailSheet = true
-                    },
-                    onInstall: {
-                        Task { await vm.install() }
+
+                // Parsed IPA metadata preview with trailing action button
+                if vm.isParsingIpa {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text("Reading IPA metadata…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
-                )
+                    .padding(.horizontal)
+                } else if let metadata = vm.ipaMetadata {
+                    IPAPreviewCard(
+                        metadata: metadata,
+                        installedVersionText: vm.installedVersionSummary,
+                        catalogBadge: vm.catalogBadge,
+                        installAction: vm.installAction,
+                        isCheckingInstalled: vm.isCheckingInstalled,
+                        isInstalling: vm.isInstalling,
+                        isInstalled: vm.isInstalled,
+                        canInstall: vm.canInstall,
+                        onTapCard: {
+                            showingDetailSheet = true
+                        },
+                        onInstall: {
+                            Task { await vm.install() }
+                        }
+                    )
+                    .padding(.horizontal)
+                }
+
+                // Progress
+                if vm.isInstalling || vm.progress > 0 {
+                    ProgressView(value: Double(vm.progress), total: 100)
+                        .padding(.horizontal)
+                    Text("\(vm.progress)%")
+                        .font(.caption.monospacedDigit())
+                }
+                
+                // Log
+                ScrollView {
+                    Text(vm.log)
+                        .font(.system(.caption, design: .monospaced))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                }
+                .frame(maxHeight: 220)
+                .padding(8)
+                .background(.regularMaterial)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
                 .padding(.horizontal)
             }
-
-            // Progress
-            if vm.isInstalling || vm.progress > 0 {
-                ProgressView(value: Double(vm.progress), total: 100)
-                    .padding(.horizontal)
-                Text("\(vm.progress)%")
-                    .font(.caption.monospacedDigit())
-            }
-
-            // Log
-            ScrollView {
-                Text(vm.log)
-                    .font(.system(.caption, design: .monospaced))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .textSelection(.enabled)
-            }
-            .frame(maxHeight: 220)
-            .padding(8)
-            .background(.regularMaterial)
-            .clipShape(RoundedRectangle(cornerRadius: 8))
-            .padding(.horizontal)
-
-            Spacer()
+            .padding(.vertical)
         }
-        .padding(.vertical)
-        .navigationTitle("AppStore--")
     }
 }
 
@@ -1619,6 +1677,26 @@ final class InstallViewModel: ObservableObject {
                 logEvent("Pairing urls.first is nil")
                 return
             }
+
+            let ext = src.pathExtension.lowercased()
+            guard ext == "mobiledevicepairing" || ext == "plist" else {
+                appendLog("Rejected non-pairing file: \(src.lastPathComponent)")
+                return
+            }
+
+            let scoped = src.startAccessingSecurityScopedResource()
+            defer {
+                if scoped {
+                    src.stopAccessingSecurityScopedResource()
+                }
+            }
+
+            let detectedKind = classifyPairingFile(at: src)
+            guard detectedKind != .none else {
+                appendLog("Rejected invalid pairing file: \(src.lastPathComponent)")
+                return
+            }
+
             do {
                 let dest = try Self.copyToAppSupport(src, name: "device.mobiledevicepairing") { [weak self] msg in
                     Task { @MainActor in self?.logEvent(msg) }
