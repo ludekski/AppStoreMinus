@@ -19,6 +19,14 @@ enum FairPlayStatus: Sendable {
         case .unknown: return "Unknown"
         }
     }
+
+    init(displayLabel: String) {
+        switch displayLabel {
+        case "FairPlay Encrypted": self = .encrypted
+        case "Decrypted / Unencrypted": self = .decrypted
+        default: self = .unknown
+        }
+    }
 }
 
 extension FairPlayStatus: nonisolated Equatable {}
@@ -735,52 +743,57 @@ private struct LibraryAppRow: View {
     let isInstalling: Bool
     let isInstalled: Bool
     let canInstall: Bool
+    let onTapRow: () -> Void
     let onInstall: () -> Void
 
     var body: some View {
         HStack(spacing: 12) {
-            Group {
-                if let icon {
-                    Image(uiImage: icon)
-                        .resizable()
-                        .scaledToFill()
-                } else {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(Color.secondary.opacity(0.2))
-                        .overlay(
-                            Text(String(item.appName.prefix(1)).uppercased())
-                                .font(.headline)
-                                .foregroundStyle(.secondary)
-                        )
+            HStack(spacing: 12) {
+                Group {
+                    if let icon {
+                        Image(uiImage: icon)
+                            .resizable()
+                            .scaledToFill()
+                    } else {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(Color.secondary.opacity(0.2))
+                            .overlay(
+                                Text(String(item.appName.prefix(1)).uppercased())
+                                    .font(.headline)
+                                    .foregroundStyle(.secondary)
+                            )
+                    }
                 }
-            }
-            .frame(width: 48, height: 48)
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .frame(width: 48, height: 48)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 
-            VStack(alignment: .leading, spacing: 3) {
-                Text(item.appName)
-                    .font(.headline)
-                    .lineLimit(1)
-
-                Text("\(item.bundleIdentifier) • v\(item.formattedVersion)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-
-                Text("\(item.formattedFileSize) • \(item.compatibility) • \(item.formattedMinOS)")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-
-                if let installedVersionText {
-                    Text("Installed on device: \(installedVersionText)")
-                        .font(.caption2)
-                        .foregroundStyle(.blue)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(item.appName)
+                        .font(.headline)
                         .lineLimit(1)
-                }
-            }
 
-            Spacer(minLength: 4)
+                    Text("\(item.bundleIdentifier) • v\(item.formattedVersion)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+
+                    Text("\(item.formattedFileSize) • \(item.formattedMinOS)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+
+                    if let installedVersionText {
+                        Text("Installed: \(installedVersionText)")
+                            .font(.caption2)
+                            .foregroundStyle(.blue)
+                            .lineLimit(1)
+                    }
+                }
+
+                Spacer(minLength: 4)
+            }
+            .contentShape(Rectangle())
+            .onTapGesture(perform: onTapRow)
 
             Button(action: onInstall) {
                 if isInstalling || isChecking {
@@ -1534,6 +1547,32 @@ struct ContentView: View {
                 }
             }
         }
+        .sheet(item: $vm.selectedLibraryItem) { item in
+            let metadata = vm.libraryDetailMetadata(for: item)
+            let detailView = IPADetailSheet(
+                metadata: metadata,
+                sourceFileName: item.storedFileName,
+                installedVersionText: vm.libraryInstalledVersionSummary(for: item),
+                catalogBadge: nil,
+                installAction: vm.libraryInstallActions[item.id] ?? .install,
+                isCheckingInstalled: vm.libraryCheckingIds.contains(item.id),
+                isInstalling: vm.libraryInstallingId == item.id,
+                isInstalled: vm.libraryInstalledIds.contains(item.id),
+                progress: vm.libraryInstallingId == item.id ? vm.libraryInstallProgress : 0,
+                canInstall: vm.canInstallLibraryItem(item),
+                onInstall: {
+                    Task { await vm.installLibraryApp(item) }
+                }
+            )
+
+            if #available(iOS 16, *) {
+                detailView
+                    .presentationDetents([.large])
+                    .presentationDragIndicator(.visible)
+            } else {
+                detailView
+            }
+        }
     }
 
     private func collapseIndicator(
@@ -1811,6 +1850,9 @@ struct ContentView: View {
                             isInstalling: vm.libraryInstallingId == item.id,
                             isInstalled: vm.libraryInstalledIds.contains(item.id),
                             canInstall: vm.canInstallLibraryItem(item),
+                            onTapRow: {
+                                vm.selectedLibraryItem = item
+                            },
                             onInstall: {
                                 Task { await vm.installLibraryApp(item) }
                             }
@@ -2146,6 +2188,7 @@ final class InstallViewModel: ObservableObject {
 
     // Library (Apps tab)
     @Published var importedApps: [LibraryAppItem] = []
+    @Published var selectedLibraryItem: LibraryAppItem?
     @Published var isImportingToLibrary = false
     @Published var libraryImportMessage: String?
     @Published var libraryImportError: String?
@@ -2190,6 +2233,21 @@ final class InstallViewModel: ObservableObject {
             return "v\(status.short_version)"
         }
         return "v\(status.short_version) (\(status.build_version))"
+    }
+
+    func libraryDetailMetadata(for item: LibraryAppItem) -> IPAMetadata {
+        IPAMetadata(
+            appName: item.appName,
+            bundleIdentifier: item.bundleIdentifier,
+            version: item.version,
+            buildNumber: item.buildNumber,
+            minimumOSVersion: item.minimumOSVersion,
+            executableName: nil,
+            compatibility: item.compatibility,
+            fileSizeBytes: item.fileSizeBytes,
+            fairPlayStatus: FairPlayStatus(displayLabel: item.fairPlayLabel),
+            icon: libraryIcon(for: item)
+        )
     }
 
     func canInstallLibraryItem(_ item: LibraryAppItem) -> Bool {
@@ -2645,6 +2703,9 @@ final class InstallViewModel: ObservableObject {
         for index in offsets {
             guard importedApps.indices.contains(index) else { continue }
             let item = importedApps[index]
+            if selectedLibraryItem?.id == item.id {
+                selectedLibraryItem = nil
+            }
             if let libraryDir {
                 let ipaURL = libraryDir.appendingPathComponent(item.storedFileName)
                 try? fm.removeItem(at: ipaURL)
