@@ -647,19 +647,26 @@ private struct ExpandableStatusPill: View {
     let tintColor: Color
     let text: String
     let isExpanded: Bool
+    var iconSize: CGFloat = 14
+    var iconFont: Font = .caption2
+    var textFont: Font = .caption.weight(.medium)
+    var horizontalPaddingCollapsed: CGFloat = 6
+    var horizontalPaddingExpanded: CGFloat = 8
+    var verticalPadding: CGFloat = 4
+    var expandedSpacing: CGFloat = 6
 
     @State private var measuredWidth: CGFloat = 0
 
     var body: some View {
-        HStack(spacing: isExpanded ? 6 : 0) {
+        HStack(spacing: isExpanded ? expandedSpacing : 0) {
             Image(systemName: systemImage)
-                .font(.caption2)
+                .font(iconFont)
                 .foregroundStyle(tintColor)
-                .frame(width: 14, height: 14)
+                .frame(width: iconSize, height: iconSize)
 
             ZStack(alignment: .leading) {
                 Text(text)
-                    .font(.caption.weight(.medium))
+                    .font(textFont)
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
                     .opacity(isExpanded ? 1 : 0)
@@ -667,11 +674,11 @@ private struct ExpandableStatusPill: View {
             .frame(width: isExpanded ? measuredWidth : 0, alignment: .leading)
             .clipped()
         }
-        .padding(.horizontal, isExpanded ? 8 : 6)
-        .padding(.vertical, 4)
+        .padding(.horizontal, isExpanded ? horizontalPaddingExpanded : horizontalPaddingCollapsed)
+        .padding(.vertical, verticalPadding)
         .background(
             Text(text)
-                .font(.caption.weight(.medium))
+                .font(textFont)
                 .lineLimit(1)
                 .fixedSize()
                 .hidden()
@@ -1122,7 +1129,7 @@ enum VpnTunnelStatus: Equatable {
         case .checking:
             return "Checking"
         case .active:
-            return "VPN Active"
+            return "VPN On"
         case .inactive:
             return "VPN Off"
         }
@@ -1417,11 +1424,28 @@ struct ContentView: View {
         }
     }
 
+    private func collapseIndicator(
+        isExpanded: Binding<Bool>,
+        taskStorage: inout Task<Void, Never>?
+    ) {
+        taskStorage?.cancel()
+        taskStorage = nil
+        if isExpanded.wrappedValue {
+            withAnimation(.easeInOut(duration: 0.35)) {
+                isExpanded.wrappedValue = false
+            }
+        }
+    }
+
     private func triggerTemporaryExpansion(
         isExpanded: Binding<Bool>,
         taskStorage: inout Task<Void, Never>?,
+        otherIsExpanded: Binding<Bool>,
+        otherTaskStorage: inout Task<Void, Never>?,
         durationNanoseconds: UInt64 = 1_800_000_000
     ) {
+        collapseIndicator(isExpanded: otherIsExpanded, taskStorage: &otherTaskStorage)
+
         taskStorage?.cancel()
         withAnimation(.easeInOut(duration: 0.35)) {
             isExpanded.wrappedValue = true
@@ -1434,6 +1458,39 @@ struct ContentView: View {
                     isExpanded.wrappedValue = false
                 }
             }
+        }
+    }
+
+    private func settingsPairingTitle(for kind: PairingKind) -> String {
+        switch kind {
+        case .none:
+            return "No Pairing File"
+        case .lockdown:
+            return "Lockdown Pairing Unsupported"
+        case .remote:
+            return "Remote Pairing Active"
+        }
+    }
+
+    private func settingsPairingIcon(for kind: PairingKind) -> String {
+        switch kind {
+        case .none:
+            return "xmark.seal"
+        case .lockdown:
+            return "xmark.seal.fill"
+        case .remote:
+            return "checkmark.seal.fill"
+        }
+    }
+
+    private func settingsPairingColor(for kind: PairingKind) -> Color {
+        switch kind {
+        case .none:
+            return .secondary
+        case .lockdown:
+            return .red
+        case .remote:
+            return .green
         }
     }
 
@@ -1505,15 +1562,95 @@ struct ContentView: View {
     private var settingsTab: some View {
         if #available(iOS 16, *) {
             NavigationStack {
-                Color.clear
+                settingsContent
                     .navigationTitle("Settings")
             }
         } else {
             NavigationView {
-                Color.clear
+                settingsContent
                     .navigationTitle("Settings")
             }
             .navigationViewStyle(.stack)
+        }
+    }
+
+    private var settingsContent: some View {
+        List {
+            Section {
+                HStack(spacing: 10) {
+                    Image(systemName: settingsPairingIcon(for: vm.pairingKind))
+                        .foregroundStyle(settingsPairingColor(for: vm.pairingKind))
+                        .font(.body)
+                    
+                    Text(settingsPairingTitle(for: vm.pairingKind))
+                        .font(.body)
+                        .lineLimit(1)
+                    
+                    Spacer()
+                    
+                    if vm.hasPairingFile {
+                        Button(role: .destructive) {
+                            vm.removePairingFile()
+                        } label: {
+                            Image(systemName: "minus")
+                                .foregroundStyle(.red)
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("Remove pairing file")
+                    } else {
+                        Button {
+                            vm.logEvent("Tap pairing (+) in Settings -> presenting sheet")
+                            activeImporter = .pairing
+                        } label: {
+                            Image(systemName: "plus")
+                                .font(.body.weight(.semibold))
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("Add pairing file")
+                    }
+                }
+            } header: {
+                Text("Pairing")
+            } footer: {
+                Text("Currently only compatible with iOS 17.4+ for Remote Pairing")
+            }
+            Section {
+                HStack(spacing: 10) {
+                    Image(systemName: vm.vpnStatus.systemImage)
+                        .foregroundStyle(vm.vpnStatus.tintColor)
+                        .font(.body)
+
+                    Text(vm.vpnStatus.shortText)
+                        .font(.body)
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+
+                    Spacer()
+
+                    Button {
+                        vm.vpnStatus = .checking
+                        vm.refreshVpnStatus(reason: "settings_tap")
+                    } label: {
+                        Group {
+                            if vm.vpnStatus == .checking {
+                                ProgressView()
+                                    .controlSize(.regular)
+                            } else {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.body.weight(.semibold))
+                                    .foregroundStyle(Color.secondary)
+                            }
+                        }
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(vm.vpnStatus == .checking)
+                    .accessibilityLabel(vm.vpnStatus == .checking ? "Checking VPN status" : "Refresh VPN status")
+                }
+            } header: {
+                Text("VPN Tunnel")
+            } footer: {
+                Text("LocalDevVPN or SideStore VPN must be active to communicate with the device")
+            }
         }
     }
     
@@ -1524,7 +1661,7 @@ struct ContentView: View {
         } label: {
             HStack(spacing: 6) {
                 Image(systemName: vm.pairingKind.statusIcon)
-                    .font(.caption2)
+                    .font(.body)
                     .foregroundStyle(vm.pairingKind.statusColor)
                 Text(vm.pairingKind.statusText)
                     .font(.caption.weight(.medium))
@@ -1543,18 +1680,18 @@ struct ContentView: View {
         Button {
             vm.refreshVpnStatus(reason: "tap")
         } label: {
-            HStack(spacing: 6) {
-                Image(systemName: vm.vpnStatus.systemImage)
-                    .font(.caption2)
-                    .foregroundStyle(vm.vpnStatus.tintColor)
-                Text(vm.vpnStatus.shortText)
-                    .font(.caption.weight(.medium))
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-            }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 4)
-            .clipShape(Capsule())
+            // HStack(spacing: 6) {
+            Image(systemName: vm.vpnStatus.systemImage)
+                .font(.body)
+                .foregroundStyle(vm.vpnStatus.tintColor)
+            // Text(vm.vpnStatus.shortText)
+            //     .font(.caption.weight(.medium))
+            //     .lineLimit(1)
+            //     .fixedSize(horizontal: true, vertical: false)
+            // }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 4)
+                .clipShape(Capsule())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("VPN status: \(vm.vpnStatus.shortText). Tap to refresh.")
@@ -1564,14 +1701,23 @@ struct ContentView: View {
         Button {
             triggerTemporaryExpansion(
                 isExpanded: $isPairingExpanded,
-                taskStorage: &pairingCollapseTask
+                taskStorage: &pairingCollapseTask,
+                otherIsExpanded: $isVpnExpanded,
+                otherTaskStorage: &vpnCollapseTask
             )
         } label: {
             ExpandableStatusPill(
                 systemImage: vm.pairingKind.statusIcon,
                 tintColor: vm.pairingKind.statusColor,
                 text: vm.pairingKind.statusText,
-                isExpanded: isPairingExpanded
+                isExpanded: isPairingExpanded,
+                iconSize: 20,
+                iconFont: .subheadline.weight(.semibold),
+                textFont: .subheadline.weight(.medium),
+                horizontalPaddingCollapsed: 10,
+                horizontalPaddingExpanded: 12,
+                verticalPadding: 7,
+                expandedSpacing: 8
             )
         }
         .buttonStyle(.plain)
@@ -1583,14 +1729,23 @@ struct ContentView: View {
             vm.refreshVpnStatus(reason: "tap")
             triggerTemporaryExpansion(
                 isExpanded: $isVpnExpanded,
-                taskStorage: &vpnCollapseTask
+                taskStorage: &vpnCollapseTask,
+                otherIsExpanded: $isPairingExpanded,
+                otherTaskStorage: &pairingCollapseTask
             )
         } label: {
             ExpandableStatusPill(
                 systemImage: vm.vpnStatus.systemImage,
                 tintColor: vm.vpnStatus.tintColor,
                 text: vm.vpnStatus.shortText,
-                isExpanded: isVpnExpanded
+                isExpanded: isVpnExpanded,
+                iconSize: 20,
+                iconFont: .subheadline.weight(.semibold),
+                textFont: .subheadline.weight(.medium),
+                horizontalPaddingCollapsed: 10,
+                horizontalPaddingExpanded: 12,
+                verticalPadding: 7,
+                expandedSpacing: 8
             )
         }
         .buttonStyle(.plain)
@@ -1603,7 +1758,7 @@ struct ContentView: View {
             VStack(spacing: 20) {
                 // VPN reminder
                 Label(
-                    "LocalDevVPN (or SideStore VPN) must be active before installing",
+                    "Activate LocalDevVPN (or SideStore VPN) before installing",
                     systemImage: "network"
                 )
                 .font(.caption)
@@ -1705,6 +1860,10 @@ final class InstallViewModel: ObservableObject {
     private var vpnPollTask: Task<Void, Never>?
     private var vpnBackgroundLoopTask: Task<Void, Never>?
 
+    var hasPairingFile: Bool {
+        pairingKind != .none || pairingURL != nil
+    }
+
     var canInstall: Bool {
         pairingKind.allowsInstall && ipaURL != nil && !isInstalled
     }
@@ -1786,6 +1945,26 @@ final class InstallViewModel: ObservableObject {
                 }
             }
         }
+    }
+
+    func removePairingFile() {
+        if let url = pairingURL ?? Self.persistedPairingURL() {
+            let fm = FileManager.default
+            if fm.fileExists(atPath: url.path) {
+                do {
+                    try fm.removeItem(at: url)
+                    appendLog("Removed saved pairing file: \(url.path)")
+                } catch {
+                    let nsErr = error as NSError
+                    appendLog("Failed to remove pairing file: \(nsErr.localizedDescription) (domain=\(nsErr.domain) code=\(nsErr.code))")
+                }
+            }
+        }
+        pairingURL = nil
+        pairingKind = .none
+        installAction = .install
+        installedStatus = nil
+        appendLog("Pairing cleared → No Pairing File Loaded")
     }
 
     func handlePairingImport(_ result: Result<[URL], Error>) {
