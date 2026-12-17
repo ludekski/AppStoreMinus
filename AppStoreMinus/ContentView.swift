@@ -642,6 +642,51 @@ private struct CatalogBadgePill: View {
     }
 }
 
+private struct ExpandableStatusPill: View {
+    let systemImage: String
+    let tintColor: Color
+    let text: String
+    let isExpanded: Bool
+
+    @State private var measuredWidth: CGFloat = 0
+
+    var body: some View {
+        HStack(spacing: isExpanded ? 6 : 0) {
+            Image(systemName: systemImage)
+                .font(.caption2)
+                .foregroundStyle(tintColor)
+                .frame(width: 14, height: 14)
+
+            ZStack(alignment: .leading) {
+                Text(text)
+                    .font(.caption.weight(.medium))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .opacity(isExpanded ? 1 : 0)
+            }
+            .frame(width: isExpanded ? measuredWidth : 0, alignment: .leading)
+            .clipped()
+        }
+        .padding(.horizontal, isExpanded ? 8 : 6)
+        .padding(.vertical, 4)
+        .background(
+            Text(text)
+                .font(.caption.weight(.medium))
+                .lineLimit(1)
+                .fixedSize()
+                .hidden()
+                .background(
+                    GeometryReader { geo in
+                        Color.clear
+                            .onAppear { measuredWidth = geo.size.width }
+                            .onChange(of: text) { _ in measuredWidth = geo.size.width }
+                    }
+                )
+        )
+        .clipShape(Capsule())
+    }
+}
+
 private struct IPAPreviewCard: View {
     let metadata: IPAMetadata
     let installedVersionText: String?
@@ -996,7 +1041,7 @@ private func resolveInstallAction(
 
 // MARK: - Pairing classification
 
-enum PairingKind {
+enum PairingKind: Equatable {
     case none
     case remote
     case lockdown
@@ -1292,6 +1337,10 @@ struct ContentView: View {
     @State private var selectedTab: AppTab = .install
     @State private var activeImporter: ActiveImporter?
     @State private var showingDetailSheet = false
+    @State private var isPairingExpanded = false
+    @State private var isVpnExpanded = false
+    @State private var pairingCollapseTask: Task<Void, Never>?
+    @State private var vpnCollapseTask: Task<Void, Never>?
 
     var body: some View {
         TabView(selection: $selectedTab) {
@@ -1368,6 +1417,26 @@ struct ContentView: View {
         }
     }
 
+    private func triggerTemporaryExpansion(
+        isExpanded: Binding<Bool>,
+        taskStorage: inout Task<Void, Never>?,
+        durationNanoseconds: UInt64 = 1_800_000_000
+    ) {
+        taskStorage?.cancel()
+        withAnimation(.easeInOut(duration: 0.35)) {
+            isExpanded.wrappedValue = true
+        }
+        taskStorage = Task {
+            try? await Task.sleep(nanoseconds: durationNanoseconds)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                withAnimation(.easeInOut(duration: 0.35)) {
+                    isExpanded.wrappedValue = false
+                }
+            }
+        }
+    }
+
     @ViewBuilder
     private var installTab: some View {
         if #available(iOS 16, *) {
@@ -1406,11 +1475,27 @@ struct ContentView: View {
             NavigationStack {
                 Color.clear
                     .navigationTitle("Apps")
+                    .toolbar {
+                        ToolbarItemGroup(placement: .topBarTrailing) {
+                            HStack(spacing: 6) {
+                                appsPairingStatusButton
+                                appsVpnStatusButton
+                            }
+                        }
+                    }
             }
         } else {
             NavigationView {
                 Color.clear
                     .navigationTitle("Apps")
+                    .toolbar {
+                        ToolbarItemGroup(placement: .navigationBarTrailing) {
+                            HStack(spacing: 6) {
+                                appsPairingStatusButton
+                                appsVpnStatusButton
+                            }
+                        }
+                    }
             }
             .navigationViewStyle(.stack)
         }
@@ -1473,6 +1558,43 @@ struct ContentView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel("VPN status: \(vm.vpnStatus.shortText). Tap to refresh.")
+    }
+
+    private var appsPairingStatusButton: some View {
+        Button {
+            triggerTemporaryExpansion(
+                isExpanded: $isPairingExpanded,
+                taskStorage: &pairingCollapseTask
+            )
+        } label: {
+            ExpandableStatusPill(
+                systemImage: vm.pairingKind.statusIcon,
+                tintColor: vm.pairingKind.statusColor,
+                text: vm.pairingKind.statusText,
+                isExpanded: isPairingExpanded
+            )
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(vm.pairingKind.statusText). Tap to show status.")
+    }
+
+    private var appsVpnStatusButton: some View {
+        Button {
+            vm.refreshVpnStatus(reason: "tap")
+            triggerTemporaryExpansion(
+                isExpanded: $isVpnExpanded,
+                taskStorage: &vpnCollapseTask
+            )
+        } label: {
+            ExpandableStatusPill(
+                systemImage: vm.vpnStatus.systemImage,
+                tintColor: vm.vpnStatus.tintColor,
+                text: vm.vpnStatus.shortText,
+                isExpanded: isVpnExpanded
+            )
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("VPN status: \(vm.vpnStatus.shortText). Tap to refresh and show status.")
     }
 
     @ViewBuilder
