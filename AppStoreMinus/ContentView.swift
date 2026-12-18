@@ -1467,7 +1467,7 @@ enum InstallAction: Equatable {
     }
 }
 
-private func compareDottedVersions(_ lhs: String, _ rhs: String) -> ComparisonResult {
+private nonisolated func compareDottedVersions(_ lhs: String, _ rhs: String) -> ComparisonResult {
     let lParts = lhs.split(separator: ".").map { Int($0) ?? 0 }
     let rParts = rhs.split(separator: ".").map { Int($0) ?? 0 }
     let count = max(lParts.count, rParts.count)
@@ -1495,7 +1495,7 @@ private func isLibraryItemNewer(_ lhs: LibraryAppItem, than rhs: LibraryAppItem)
     return lhs.importedAt > rhs.importedAt
 }
 
-private func resolveInstallAction(
+private nonisolated func resolveInstallAction(
     ipaVersion: String,
     ipaBuild: String,
     installed: InstalledAppStatus?
@@ -1836,6 +1836,14 @@ struct ContentView: View {
                 vm.refreshVpnStatus(reason: "foreground")
             }
         }
+        .onChange(of: appsSearchText) { query in
+            let searching = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            vm.isAppsSearchActive = searching
+            if searching {
+                collapseIndicator(isExpanded: $isPairingExpanded, taskStorage: &pairingCollapseTask)
+                collapseIndicator(isExpanded: $isVpnExpanded, taskStorage: &vpnCollapseTask)
+            }
+        }
         .sheet(item: $activeImporter) { importer in
             DocumentPickerRepresentable(
                 contentTypes: importer.contentTypes,
@@ -2065,7 +2073,7 @@ struct ContentView: View {
                     .navigationTitle("Apps")
                     .searchable(
                         text: $appsSearchText,
-                        placement: .navigationBarDrawer(displayMode: .automatic),
+                        placement: .automatic,
                         prompt: "Search apps or bundle ID"
                     )
                     .toolbar {
@@ -2086,7 +2094,7 @@ struct ContentView: View {
                     .navigationTitle("Apps")
                     .searchable(
                         text: $appsSearchText,
-                        placement: .navigationBarDrawer(displayMode: .automatic),
+                        placement: .automatic,
                         prompt: "Search apps or bundle ID"
                     )
                     .toolbar {
@@ -2676,6 +2684,10 @@ final class InstallViewModel: ObservableObject {
     private var delistedLookupTask: Task<Void, Never>?
     private var vpnPollTask: Task<Void, Never>?
     private var vpnBackgroundLoopTask: Task<Void, Never>?
+
+    /// Set by ContentView while the Apps tab search field has text, so
+    /// background polling doesn't churn @Published state mid-search.
+    var isAppsSearchActive = false
     private var libraryIconsCache: [UUID: UIImage] = [:]
 
     var groupedLibraryApps: [LibraryAppGroup] {
@@ -2813,7 +2825,9 @@ final class InstallViewModel: ObservableObject {
                         if let metadata = self.ipaMetadata {
                             self.checkInstalledStatusIfPossible(for: metadata)
                         }
-                        self.refreshLibraryInstalledStatuses()
+                        if !self.isAppsSearchActive {
+                            self.refreshLibraryInstalledStatuses()
+                        }
                     }
                 }
             }
@@ -3017,12 +3031,51 @@ final class InstallViewModel: ObservableObject {
     }
 
     func refreshLibraryInstalledStatuses() {
-        guard pairingKind.allowsInstall, pairingURL?.path != nil else {
+        guard pairingKind.allowsInstall, let pairingPath = pairingURL?.path else {
             libraryCheckingIds.removeAll()
             return
         }
-        for item in importedApps {
-            refreshLibraryInstalledStatus(for: item)
+        let items = importedApps.filter {
+            !$0.bundleIdentifier.isEmpty && $0.bundleIdentifier != "Unknown"
+        }
+        guard !items.isEmpty else { return }
+
+        let ids = Set(items.map(\.id))
+        libraryCheckingIds.formUnion(ids)
+
+        Task {
+            var nextStatuses: [UUID: InstalledAppStatus] = [:]
+            var nextActions: [UUID: InstallAction] = [:]
+
+            await withTaskGroup(of: (UUID, InstalledAppStatus?, InstallAction).self) { group in
+                for item in items {
+                    group.addTask {
+                        let status = await Task.detached(priority: .utility) {
+                            RustBridge.checkInstalledApp(
+                                pairingPath: pairingPath,
+                                bundleId: item.bundleIdentifier
+                            )
+                        }.value
+                        let action = status.map {
+                            resolveInstallAction(
+                                ipaVersion: item.version,
+                                ipaBuild: item.buildNumber,
+                                installed: $0
+                            )
+                        } ?? .install
+                        return (item.id, status, action)
+                    }
+                }
+                for await (id, status, action) in group {
+                    if let status { nextStatuses[id] = status }
+                    nextActions[id] = action
+                }
+            }
+
+            guard !Task.isCancelled else { return }
+            libraryCheckingIds.subtract(ids)
+            libraryInstalledStatuses.merge(nextStatuses) { _, new in new }
+            libraryInstallActions.merge(nextActions) { _, new in new }
         }
     }
 
