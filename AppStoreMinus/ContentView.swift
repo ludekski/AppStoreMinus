@@ -863,6 +863,8 @@ private struct SwipeToDeleteRow<Content: View>: View {
 }
 
 private struct LibraryAppRow: View {
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
     let item: LibraryAppItem
     let versionCount: Int
     let icon: UIImage?
@@ -903,7 +905,7 @@ private struct LibraryAppRow: View {
                             .font(.headline)
                             .lineLimit(1)
 
-                        if let catalogBadge {
+                        if horizontalSizeClass != .compact, let catalogBadge {
                             CatalogBadgePill(badge: catalogBadge)
                         }
                     }
@@ -930,6 +932,10 @@ private struct LibraryAppRow: View {
                             .font(.caption2)
                             .foregroundStyle(.blue)
                             .lineLimit(1)
+                    }
+
+                    if horizontalSizeClass == .compact, let catalogBadge {
+                        CatalogBadgePill(badge: catalogBadge)
                     }
                 }
 
@@ -960,6 +966,8 @@ private struct LibraryAppRow: View {
 }
 
 private struct IPAPreviewCard: View {
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
     let metadata: IPAMetadata
     let installedVersionText: String?
     let catalogBadge: CatalogBadge?
@@ -998,7 +1006,7 @@ private struct IPAPreviewCard: View {
                             .font(.headline)
                             .lineLimit(1)
 
-                        if let catalogBadge {
+                        if horizontalSizeClass != .compact, let catalogBadge {
                             CatalogBadgePill(badge: catalogBadge)
                         }
                     }
@@ -1018,6 +1026,10 @@ private struct IPAPreviewCard: View {
                             .font(.caption2)
                             .foregroundStyle(.blue)
                             .lineLimit(1)
+                    }
+
+                    if horizontalSizeClass == .compact, let catalogBadge {
+                        CatalogBadgePill(badge: catalogBadge)
                     }
                 }
                 Spacer(minLength: 4)
