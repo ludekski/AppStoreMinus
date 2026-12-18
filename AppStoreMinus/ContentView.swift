@@ -867,6 +867,7 @@ private struct LibraryAppRow: View {
     let versionCount: Int
     let icon: UIImage?
     let installedVersionText: String?
+    var catalogBadge: CatalogBadge? = nil
     let installAction: InstallAction
     let isChecking: Bool
     let isInstalling: Bool
@@ -897,9 +898,15 @@ private struct LibraryAppRow: View {
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(item.appName)
-                        .font(.headline)
-                        .lineLimit(1)
+                    HStack(spacing: 6) {
+                        Text(item.appName)
+                            .font(.headline)
+                            .lineLimit(1)
+
+                        if let catalogBadge {
+                            CatalogBadgePill(badge: catalogBadge)
+                        }
+                    }
 
                     Text(item.bundleIdentifier)
                         .font(.caption)
@@ -1902,7 +1909,7 @@ struct ContentView: View {
                     metadata: metadata,
                     sourceFileName: latest.storedFileName,
                     installedVersionText: vm.libraryInstalledVersionSummary(for: latest),
-                    catalogBadge: nil,
+                    catalogBadge: vm.libraryCatalogBadges[group.bundleIdentifier],
                     installAction: vm.libraryInstallActions[latest.id] ?? .install,
                     isCheckingInstalled: vm.libraryCheckingIds.contains(latest.id),
                     isInstalling: vm.libraryInstallingId == latest.id,
@@ -2308,6 +2315,7 @@ struct ContentView: View {
                                         versionCount: group.versions.count,
                                         icon: vm.libraryIcon(for: latest),
                                         installedVersionText: vm.libraryInstalledVersionSummary(for: latest),
+                                        catalogBadge: vm.libraryCatalogBadges[group.bundleIdentifier],
                                         installAction: vm.libraryInstallActions[latest.id] ?? .install,
                                         isChecking: vm.libraryCheckingIds.contains(latest.id),
                                         isInstalling: vm.libraryInstallingId == latest.id,
@@ -2678,6 +2686,8 @@ final class InstallViewModel: ObservableObject {
     @Published var libraryInstalledIds: Set<UUID> = []
     @Published var libraryInstallProgress: Int32 = 0
     @Published var libraryInstallLog = ""
+    @Published var libraryCatalogBadges: [String: CatalogBadge] = [:]
+    private var libraryCatalogCheckedIds: Set<String> = []
 
     private var pairingURL: URL?
     private var hasActiveIpaSecurityScope = false
@@ -2768,6 +2778,7 @@ final class InstallViewModel: ObservableObject {
         startBackgroundVpnPolling()
         refreshVpnStatus(reason: "launch")
         refreshLibraryInstalledStatuses()
+        refreshLibraryCatalogBadges()
     }
 
     deinit {
@@ -3015,6 +3026,7 @@ final class InstallViewModel: ObservableObject {
                     libraryImportMessage = "Imported \(newItem.appName) \(newItem.formattedVersion)"
                     appendLog("Library imported: \(newItem.appName) (\(newItem.bundleIdentifier)) v\(newItem.formattedVersion)")
                     refreshLibraryInstalledStatus(for: newItem)
+                    refreshLibraryCatalogBadge(for: newItem.bundleIdentifier, fairPlayLabel: newItem.fairPlayLabel)
                 } catch {
                     isImportingToLibrary = false
                     libraryImportError = error.localizedDescription
@@ -3076,6 +3088,64 @@ final class InstallViewModel: ObservableObject {
             libraryCheckingIds.subtract(ids)
             libraryInstalledStatuses.merge(nextStatuses) { _, new in new }
             libraryInstallActions.merge(nextActions) { _, new in new }
+        }
+    }
+
+    func refreshLibraryCatalogBadges() {
+        let groups = groupedLibraryApps
+        guard !groups.isEmpty else { return }
+
+        let pending = groups.filter { group in
+            !group.bundleIdentifier.isEmpty &&
+            group.bundleIdentifier != "Unknown" &&
+            !libraryCatalogCheckedIds.contains(group.bundleIdentifier)
+        }
+        guard !pending.isEmpty else { return }
+
+        for group in pending {
+            libraryCatalogCheckedIds.insert(group.bundleIdentifier)
+        }
+
+        Task {
+            var updates: [String: CatalogBadge] = [:]
+
+            await withTaskGroup(of: (String, CatalogBadge?).self) { groupTask in
+                for group in pending {
+                    let bundleId = group.bundleIdentifier
+                    let isDecrypted = FairPlayStatus(displayLabel: group.latest.fairPlayLabel) == .decrypted
+                    groupTask.addTask {
+                        let missing = await AppStoreCatalogClient.isMissingFromCatalog(bundleId: bundleId)
+                        guard let missing else { return (bundleId, nil) }
+                        let badge: CatalogBadge? = missing ? (isDecrypted ? .decrypted : .delisted) : nil
+                        return (bundleId, badge)
+                    }
+                }
+                for await (bundleId, badge) in groupTask {
+                    if let badge {
+                        updates[bundleId] = badge
+                    }
+                }
+            }
+
+            guard !Task.isCancelled else { return }
+            if !updates.isEmpty {
+                libraryCatalogBadges.merge(updates) { _, new in new }
+            }
+        }
+    }
+
+    func refreshLibraryCatalogBadge(for bundleIdentifier: String, fairPlayLabel: String) {
+        guard !bundleIdentifier.isEmpty, bundleIdentifier != "Unknown" else { return }
+        let isDecrypted = FairPlayStatus(displayLabel: fairPlayLabel) == .decrypted
+
+        Task {
+            let missing = await AppStoreCatalogClient.isMissingFromCatalog(bundleId: bundleIdentifier)
+            guard let missing else { return }
+            if missing {
+                libraryCatalogBadges[bundleIdentifier] = isDecrypted ? .decrypted : .delisted
+            } else {
+                libraryCatalogBadges.removeValue(forKey: bundleIdentifier)
+            }
         }
     }
 
@@ -3260,6 +3330,8 @@ final class InstallViewModel: ObservableObject {
         }
 
         importedApps.removeAll { idsToRemove.contains($0.id) }
+        libraryCatalogBadges.removeValue(forKey: bundleIdentifier)
+        libraryCatalogCheckedIds.remove(bundleIdentifier)
         saveLibraryIndex()
     }
 
