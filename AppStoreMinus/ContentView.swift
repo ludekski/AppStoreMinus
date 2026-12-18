@@ -2823,6 +2823,7 @@ final class InstallViewModel: ObservableObject {
     private var delistedLookupTask: Task<Void, Never>?
     private var vpnPollTask: Task<Void, Never>?
     private var vpnBackgroundLoopTask: Task<Void, Never>?
+    private var libraryProgressResetTask: Task<Void, Never>?
 
     /// Set by ContentView while the Apps tab search field has text, so
     /// background polling doesn't churn @Published state mid-search.
@@ -2913,6 +2914,7 @@ final class InstallViewModel: ObservableObject {
     deinit {
         vpnPollTask?.cancel()
         vpnBackgroundLoopTask?.cancel()
+        libraryProgressResetTask?.cancel()
     }
 
     func logEvent(_ line: String) {
@@ -3327,6 +3329,7 @@ final class InstallViewModel: ObservableObject {
         }
 
         guard libraryInstallingId == nil else { return }
+        libraryProgressResetTask?.cancel()
 
         let ipaFileURL: URL
         do {
@@ -3393,6 +3396,18 @@ final class InstallViewModel: ObservableObject {
             libraryImportError = failLine
             appendLibraryInstallLog(failLine)
             appendLog("Failed with code \(code).")
+        }
+        scheduleLibraryProgressReset()
+    }
+
+    private func scheduleLibraryProgressReset(afterNanoseconds delay: UInt64 = 3_000_000_000) {
+        libraryProgressResetTask?.cancel()
+        libraryProgressResetTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: delay)
+            guard !Task.isCancelled, let self else { return }
+            if self.libraryInstallingId == nil {
+                self.libraryInstallProgress = 0
+            }
         }
     }
 
