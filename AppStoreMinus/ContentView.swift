@@ -102,9 +102,44 @@ struct LibraryAppItem: Identifiable, Codable, Equatable, Sendable {
         return "\(version) (\(buildNumber))"
     }
 
+    var formattedDetailVersion: String {
+        if buildNumber.isEmpty || buildNumber == version {
+            return version
+        }
+        return "\(version) (Build \(buildNumber))"
+    }
+
     var formattedMinOS: String {
         minimumOSVersion.isEmpty ? "Unknown" : "iOS \(minimumOSVersion)+"
     }
+
+    var formattedImportedDate: String {
+        let now = Date()
+        let seconds = now.timeIntervalSince(importedAt)
+        if seconds < 7 * 86_400 {
+            let relative = RelativeDateTimeFormatter()
+            relative.unitsStyle = .full
+            return "Imported \(relative.localizedString(for: importedAt, relativeTo: now))"
+        } else {
+            let df = DateFormatter()
+            df.dateStyle = .medium
+            df.timeStyle = .none
+            return "Imported \(df.string(from: importedAt))"
+        }
+    }
+}
+
+struct LibraryAppGroup: Identifiable, Equatable {
+    let bundleIdentifier: String
+    let versions: [LibraryAppItem] // sorted newest first
+
+    var id: String { bundleIdentifier }
+    var latest: LibraryAppItem { versions[0] }
+}
+
+private struct SelectedLibraryApp: Identifiable, Equatable {
+    let bundleIdentifier: String
+    var id: String { bundleIdentifier }
 }
 
 enum IPAParserError: LocalizedError {
@@ -736,6 +771,7 @@ private struct ExpandableStatusPill: View {
 
 private struct LibraryAppRow: View {
     let item: LibraryAppItem
+    let versionCount: Int
     let icon: UIImage?
     let installedVersionText: String?
     let installAction: InstallAction
@@ -772,12 +808,19 @@ private struct LibraryAppRow: View {
                         .font(.headline)
                         .lineLimit(1)
 
-                    Text("\(item.bundleIdentifier) • v\(item.formattedVersion)")
+                    Text(item.bundleIdentifier)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
 
                     Text("\(item.formattedFileSize) • \(item.formattedMinOS)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+
+                    Text(versionCount > 1
+                         ? "\(versionCount) versions available"
+                         : "v\(item.formattedVersion)")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -869,7 +912,7 @@ private struct IPAPreviewCard: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
-                    
+
                     if let installedVersionText {
                         Text("Installed on device: \(installedVersionText)")
                             .font(.caption2)
@@ -905,8 +948,16 @@ private struct IPAPreviewCard: View {
     }
 }
 
+private enum DetailSheetTab: String, CaseIterable, Identifiable {
+    case overview
+    case versions
+
+    var id: Self { self }
+}
+
 private struct IPADetailSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @State private var selectedTab: DetailSheetTab = .overview
 
     let metadata: IPAMetadata
     let sourceFileName: String
@@ -919,6 +970,17 @@ private struct IPADetailSheet: View {
     let progress: Int32
     let canInstall: Bool
     let onInstall: () -> Void
+
+    // Optional Library Versions tab support (populated only when opened from Apps tab)
+    var libraryVersions: [LibraryAppItem] = []
+    var libraryInstallActions: [UUID: InstallAction] = [:]
+    var libraryCheckingIds: Set<UUID> = []
+    var libraryInstallingId: UUID? = nil
+    var libraryInstalledIds: Set<UUID> = []
+    var libraryInstallProgress: Int32 = 0
+    var canInstallVersion: ((LibraryAppItem) -> Bool)? = nil
+    var onInstallVersion: ((LibraryAppItem) -> Void)? = nil
+    var onDeleteVersion: ((LibraryAppItem) -> Void)? = nil
 
     var body: some View {
         ScrollView {
@@ -964,7 +1026,9 @@ private struct IPADetailSheet: View {
                             .font(.title2.weight(.bold))
                             .lineLimit(2)
 
-                        Text("v\(metadata.version) • \(metadata.bundleIdentifier)")
+                        Text(selectedTab == .versions
+                             ? metadata.bundleIdentifier
+                             : "v\(metadata.version) • \(metadata.bundleIdentifier)")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -987,108 +1051,255 @@ private struct IPADetailSheet: View {
                     Spacer(minLength: 0)
                 }
 
-                // Full-width primary action button
-                VStack(spacing: 8) {
-                    Button(action: onInstall) {
-                        if isInstalling || isCheckingInstalled {
-                            HStack(spacing: 8) {
-                                ProgressView()
-                                    .tint(.white)
-                                Text(isCheckingInstalled ? "Checking…" : "\(progress)%")
-                                    .font(.headline)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 6)
-                        } else if isInstalled {
-                            Text("Installed")
-                                .font(.headline)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 6)
-                        } else {
-                            Text(installAction.buttonTitle)
-                                .font(.headline)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 6)
-                        }
+                // Segmented tab picker (Overview / Versions (N)) when opened from library
+                if !libraryVersions.isEmpty {
+                    Picker("Section", selection: $selectedTab) {
+                        Text("Overview").tag(DetailSheetTab.overview)
+                        Text("Versions (\(libraryVersions.count))").tag(DetailSheetTab.versions)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(isInstalled ? .green : .accentColor)
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .disabled(!canInstall || isInstalling || isCheckingInstalled || isInstalled)
-
-                    if isInstalling {
-                        ProgressView(value: Double(progress), total: 100)
-                    }
+                    .pickerStyle(.segmented)
                 }
 
-                // Device status banner (only shown when already installed on device)
-                if let installedVersionText {
-                    HStack {
-                        Text("Installed on Device")
-                            .font(.subheadline.weight(.medium))
-                        Spacer()
-                        Text(installedVersionText)
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 12)
-                    .background(Color(.secondarySystemBackground))
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                }
-
-                // INFORMATION section
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("INFORMATION")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 4)
-
-                    VStack(spacing: 0) {
-                        DetailInfoRow(label: "Bundle Identifier", value: metadata.bundleIdentifier)
-                        Divider().padding(.leading, 14)
-                        DetailInfoRow(label: "Version", value: metadata.formattedDetailVersion)
-                        Divider().padding(.leading, 14)
-                        DetailInfoRow(label: "Minimum OS", value: metadata.formattedMinOS)
-                        Divider().padding(.leading, 14)
-                        DetailInfoRow(label: "Compatibility", value: metadata.detailCompatibility)
-                        Divider().padding(.leading, 14)
-                        DetailInfoRow(label: "File Size", value: metadata.formattedFileSize)
-                        Divider().padding(.leading, 14)
-                        DetailInfoRow(label: "Binary Encryption", value: metadata.fairPlayStatus.displayLabel)
-                        if let exec = metadata.executableName, !exec.isEmpty {
-                            Divider().padding(.leading, 14)
-                            DetailInfoRow(label: "Executable", value: exec)
-                        }
-                        Divider().padding(.leading, 14)
-                        DetailInfoRow(label: "Target Path", value: "PublicStaging/temp_restore.ipa")
-                    }
-                    .background(Color(.secondarySystemBackground))
-                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                }
-
-                // Downgrade notice callout
-                if installAction == .downgrade {
-                    Text("Notice: iOS supports in-place downgrades without uninstalling, preserving your data. However, data schema compatibility is not guaranteed across different app versions.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .padding(14)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color(.secondarySystemBackground))
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                }
-
-                // Source archive caption
-                if !sourceFileName.isEmpty {
-                    Text("Extracted from \(sourceFileName)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 4)
+                if selectedTab == .versions && !libraryVersions.isEmpty {
+                    versionsContent
+                } else {
+                    overviewContent
                 }
             }
             .padding(20)
         }
         .background(Color(.systemGroupedBackground))
+    }
+
+    @ViewBuilder
+    private var overviewContent: some View {
+        // Full-width primary action button (latest version when multiple exist)
+        VStack(spacing: 8) {
+            Button(action: onInstall) {
+                if isInstalling || isCheckingInstalled {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .tint(.white)
+                        Text(isCheckingInstalled ? "Checking…" : "\(progress)%")
+                            .font(.headline)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
+                } else if isInstalled {
+                    Text("Installed")
+                        .font(.headline)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                } else {
+                    Text(installAction.buttonTitle)
+                        .font(.headline)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(isInstalled ? .green : .accentColor)
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .disabled(!canInstall || isInstalling || isCheckingInstalled || isInstalled)
+
+            if isInstalling {
+                ProgressView(value: Double(progress), total: 100)
+            }
+        }
+
+        // Device status banner (only shown when already installed on device)
+        if let installedVersionText {
+            HStack {
+                Text("Installed on Device")
+                    .font(.subheadline.weight(.medium))
+                Spacer()
+                Text(installedVersionText)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .background(Color(.secondarySystemBackground))
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+
+        // INFORMATION section
+        VStack(alignment: .leading, spacing: 8) {
+            Text("INFORMATION")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 4)
+
+            VStack(spacing: 0) {
+                DetailInfoRow(label: "Bundle Identifier", value: metadata.bundleIdentifier)
+                Divider().padding(.leading, 14)
+                DetailInfoRow(label: "Version", value: metadata.formattedDetailVersion)
+                Divider().padding(.leading, 14)
+                DetailInfoRow(label: "Minimum OS", value: metadata.formattedMinOS)
+                Divider().padding(.leading, 14)
+                DetailInfoRow(label: "Compatibility", value: metadata.detailCompatibility)
+                Divider().padding(.leading, 14)
+                DetailInfoRow(label: "File Size", value: metadata.formattedFileSize)
+                Divider().padding(.leading, 14)
+                DetailInfoRow(label: "Binary Encryption", value: metadata.fairPlayStatus.displayLabel)
+                if let exec = metadata.executableName, !exec.isEmpty {
+                    Divider().padding(.leading, 14)
+                    DetailInfoRow(label: "Executable", value: exec)
+                }
+                Divider().padding(.leading, 14)
+                DetailInfoRow(label: "Target Path", value: "PublicStaging/temp_restore.ipa")
+            }
+            .background(Color(.secondarySystemBackground))
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+
+        // Downgrade notice callout
+        if installAction == .downgrade {
+            Text("Notice: iOS supports in-place downgrades without uninstalling, preserving your data. However, data schema compatibility is not guaranteed across different app versions.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color(.secondarySystemBackground))
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+
+        // Source archive caption
+        if !sourceFileName.isEmpty {
+            Text("Extracted from \(sourceFileName)")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 4)
+        }
+    }
+
+    @ViewBuilder
+    private var versionsContent: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("IMPORTED VERSIONS")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text("\(libraryVersions.count) \(libraryVersions.count == 1 ? "version" : "versions") available")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 4)
+
+            VStack(spacing: 0) {
+                ForEach(Array(libraryVersions.enumerated()), id: \.element.id) { index, versionItem in
+                    let isLatest = (index == 0)
+                    let itemAction = libraryInstallActions[versionItem.id] ?? .install
+                    let itemChecking = libraryCheckingIds.contains(versionItem.id)
+                    let itemInstalling = libraryInstallingId == versionItem.id
+                    let itemInstalled = libraryInstalledIds.contains(versionItem.id)
+                    let itemCanInstall = canInstallVersion?(versionItem) ?? false
+
+                    VStack(spacing: 8) {
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 6) {
+                                    Text("v\(versionItem.version)")
+                                        .font(.headline.weight(.semibold))
+                                        .foregroundStyle(.primary)
+
+                                    if !versionItem.buildNumber.isEmpty && versionItem.buildNumber != versionItem.version {
+                                        Text("(\(versionItem.buildNumber))")
+                                            .font(.subheadline)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    
+                                    if isLatest {
+                                        Text("LATEST")
+                                            .font(.caption2.weight(.bold))
+                                            .foregroundStyle(.green)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(Color.green.opacity(0.14))
+                                            .clipShape(Capsule())
+                                    }
+                                }
+                                
+                                Text("\(versionItem.formattedFileSize) • \(versionItem.formattedMinOS)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                
+                                Text(versionItem.formattedImportedDate)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            
+                            Spacer(minLength: 4)
+                            
+                            Button {
+                                onInstallVersion?(versionItem)
+                            } label: {
+                                if itemInstalling || itemChecking {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                        .frame(minWidth: 58)
+                                } else if itemInstalled {
+                                    Text("Installed")
+                                        .font(.subheadline.weight(.semibold))
+                                } else {
+                                    Text(itemAction.buttonTitle)
+                                        .font(.subheadline.weight(.semibold))
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(itemInstalled ? .green : .accentColor)
+                            .clipShape(Capsule())
+                            .disabled(!itemCanInstall || itemInstalling || itemChecking || itemInstalled)
+                        }
+
+                        if itemInstalling {
+                            ProgressView(value: Double(libraryInstallProgress), total: 100)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                    .contextMenu {
+                        if let onDeleteVersion {
+                            Button(role: .destructive) {
+                                onDeleteVersion(versionItem)
+                            } label: {
+                                Label("Delete Version", systemImage: "trash")
+                            }
+                        }
+                    }
+
+                    if index < libraryVersions.count - 1 {
+                        Divider().padding(.leading, 14)
+                    }
+                }
+            }
+            .background(Color(.secondarySystemBackground))
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+
+        // Downgrade notice box
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "info.circle")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .padding(.top, 1)
+
+            Text("**Notice:** Installing an older version will perform an in-place downgrade without data loss. Ensure database compatibility.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(.secondarySystemBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+        Text("Files stored locally in Application Support/AppStoreMinus/Library/")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 4)
     }
 }
 
@@ -1146,6 +1357,20 @@ private func compareDottedVersions(_ lhs: String, _ rhs: String) -> ComparisonRe
         if lVal > rVal { return .orderedDescending }
     }
     return .orderedSame
+}
+
+private func isLibraryItemNewer(_ lhs: LibraryAppItem, than rhs: LibraryAppItem) -> Bool {
+    let verCmp = compareDottedVersions(lhs.version, rhs.version)
+    if verCmp != .orderedSame {
+        return verCmp == .orderedDescending
+    }
+    if !lhs.buildNumber.isEmpty && !rhs.buildNumber.isEmpty {
+        let buildCmp = compareDottedVersions(lhs.buildNumber, rhs.buildNumber)
+        if buildCmp != .orderedSame {
+            return buildCmp == .orderedDescending
+        }
+    }
+    return lhs.importedAt > rhs.importedAt
 }
 
 private func resolveInstallAction(
@@ -1210,10 +1435,7 @@ private func classifyPairingFile(at url: URL) -> PairingKind {
         return .none
     }
 
-    let dict: [String: Any]
-    if let d = plist as? [String: Any] {
-        dict = d
-    } else {
+    guard let dict = plist as? [String: Any] else {
         return .none
     }
 
@@ -1248,34 +1470,25 @@ enum VpnTunnelStatus: Equatable {
 
     var shortText: String {
         switch self {
-        case .checking:
-            return "Checking"
-        case .active:
-            return "VPN On"
-        case .inactive:
-            return "VPN Off"
+        case .checking: return "Checking"
+        case .active: return "VPN On"
+        case .inactive: return "VPN Off"
         }
     }
 
     var systemImage: String {
         switch self {
-        case .checking:
-            return "arrow.triangle.2.circlepath"
-        case .active:
-            return "circle.fill"
-        case .inactive:
-            return "exclamationmark.circle.fill"
+        case .checking: return "arrow.triangle.2.circlepath"
+        case .active: return "circle.fill"
+        case .inactive: return "exclamationmark.circle.fill"
         }
     }
 
     var tintColor: Color {
         switch self {
-        case .checking:
-            return .secondary
-        case .active:
-            return .green
-        case .inactive:
-            return .orange
+        case .checking: return .secondary
+        case .active: return .green
+        case .inactive: return .orange
         }
     }
 }
@@ -1467,6 +1680,7 @@ struct ContentView: View {
     @State private var selectedTab: AppTab = .install
     @State private var activeImporter: ActiveImporter?
     @State private var showingDetailSheet = false
+    @State private var selectedLibraryApp: SelectedLibraryApp?
     @State private var isPairingExpanded = false
     @State private var isVpnExpanded = false
     @State private var pairingCollapseTask: Task<Void, Never>?
@@ -1547,30 +1761,51 @@ struct ContentView: View {
                 }
             }
         }
-        .sheet(item: $vm.selectedLibraryItem) { item in
-            let metadata = vm.libraryDetailMetadata(for: item)
-            let detailView = IPADetailSheet(
-                metadata: metadata,
-                sourceFileName: item.storedFileName,
-                installedVersionText: vm.libraryInstalledVersionSummary(for: item),
-                catalogBadge: nil,
-                installAction: vm.libraryInstallActions[item.id] ?? .install,
-                isCheckingInstalled: vm.libraryCheckingIds.contains(item.id),
-                isInstalling: vm.libraryInstallingId == item.id,
-                isInstalled: vm.libraryInstalledIds.contains(item.id),
-                progress: vm.libraryInstallingId == item.id ? vm.libraryInstallProgress : 0,
-                canInstall: vm.canInstallLibraryItem(item),
-                onInstall: {
-                    Task { await vm.installLibraryApp(item) }
-                }
-            )
+        .sheet(item: $selectedLibraryApp) { selection in
+            if let group = vm.libraryGroup(for: selection.bundleIdentifier) {
+                let latest = group.latest
+                let metadata = vm.libraryDetailMetadata(for: latest)
+                let detailView = IPADetailSheet(
+                    metadata: metadata,
+                    sourceFileName: latest.storedFileName,
+                    installedVersionText: vm.libraryInstalledVersionSummary(for: latest),
+                    catalogBadge: nil,
+                    installAction: vm.libraryInstallActions[latest.id] ?? .install,
+                    isCheckingInstalled: vm.libraryCheckingIds.contains(latest.id),
+                    isInstalling: vm.libraryInstallingId == latest.id,
+                    isInstalled: vm.libraryInstalledIds.contains(latest.id),
+                    progress: vm.libraryInstallingId == latest.id ? vm.libraryInstallProgress : 0,
+                    canInstall: vm.canInstallLibraryItem(latest),
+                    onInstall: {
+                        Task { await vm.installLibraryApp(latest) }
+                    },
+                    libraryVersions: group.versions,
+                    libraryInstallActions: vm.libraryInstallActions,
+                    libraryCheckingIds: vm.libraryCheckingIds,
+                    libraryInstallingId: vm.libraryInstallingId,
+                    libraryInstalledIds: vm.libraryInstalledIds,
+                    libraryInstallProgress: vm.libraryInstallProgress,
+                    canInstallVersion: { item in
+                        vm.canInstallLibraryItem(item)
+                    },
+                    onInstallVersion: { item in
+                        Task { await vm.installLibraryApp(item) }
+                    },
+                    onDeleteVersion: { item in
+                        vm.removeLibraryApp(item)
+                        if vm.libraryGroup(for: selection.bundleIdentifier) == nil {
+                            selectedLibraryApp = nil
+                        }
+                    }
+                )
 
-            if #available(iOS 16, *) {
-                detailView
-                    .presentationDetents([.large])
-                    .presentationDragIndicator(.visible)
-            } else {
-                detailView
+                if #available(iOS 16, *) {
+                    detailView
+                        .presentationDetents([.large])
+                        .presentationDragIndicator(.visible)
+                } else {
+                    detailView
+                }
             }
         }
     }
@@ -1614,34 +1849,25 @@ struct ContentView: View {
 
     private func settingsPairingTitle(for kind: PairingKind) -> String {
         switch kind {
-        case .none:
-            return "No Pairing File"
-        case .lockdown:
-            return "Lockdown Pairing Unsupported"
-        case .remote:
-            return "Remote Pairing Active"
+        case .none: return "No Pairing File"
+        case .lockdown: return "Lockdown Pairing Unsupported"
+        case .remote: return "Remote Pairing Active"
         }
     }
 
     private func settingsPairingIcon(for kind: PairingKind) -> String {
         switch kind {
-        case .none:
-            return "xmark.seal"
-        case .lockdown:
-            return "xmark.seal.fill"
-        case .remote:
-            return "checkmark.seal.fill"
+        case .none: return "xmark.seal"
+        case .lockdown: return "xmark.seal.fill"
+        case .remote: return "checkmark.seal.fill"
         }
     }
 
     private func settingsPairingColor(for kind: PairingKind) -> Color {
         switch kind {
-        case .none:
-            return .secondary
-        case .lockdown:
-            return .red
-        case .remote:
-            return .green
+        case .none: return .secondary
+        case .lockdown: return .red
+        case .remote: return .green
         }
     }
 
@@ -1731,7 +1957,8 @@ struct ContentView: View {
 
     @ViewBuilder
     private var appsContent: some View {
-        if vm.importedApps.isEmpty && !vm.isImportingToLibrary {
+        let groups = vm.groupedLibraryApps
+        if groups.isEmpty && !vm.isImportingToLibrary {
             VStack(spacing: 16) {
                 Image(systemName: "square.stack.3d.up")
                     .font(.system(size: 44))
@@ -1840,29 +2067,37 @@ struct ContentView: View {
                 }
 
                 Section {
-                    ForEach(vm.importedApps) { item in
+                    ForEach(groups) { group in
+                        let latest = group.latest
                         LibraryAppRow(
-                            item: item,
-                            icon: vm.libraryIcon(for: item),
-                            installedVersionText: vm.libraryInstalledVersionSummary(for: item),
-                            installAction: vm.libraryInstallActions[item.id] ?? .install,
-                            isChecking: vm.libraryCheckingIds.contains(item.id),
-                            isInstalling: vm.libraryInstallingId == item.id,
-                            isInstalled: vm.libraryInstalledIds.contains(item.id),
-                            canInstall: vm.canInstallLibraryItem(item),
+                            item: latest,
+                            versionCount: group.versions.count,
+                            icon: vm.libraryIcon(for: latest),
+                            installedVersionText: vm.libraryInstalledVersionSummary(for: latest),
+                            installAction: vm.libraryInstallActions[latest.id] ?? .install,
+                            isChecking: vm.libraryCheckingIds.contains(latest.id),
+                            isInstalling: vm.libraryInstallingId == latest.id,
+                            isInstalled: vm.libraryInstalledIds.contains(latest.id),
+                            canInstall: vm.canInstallLibraryItem(latest),
                             onTapRow: {
-                                vm.selectedLibraryItem = item
+                                selectedLibraryApp = SelectedLibraryApp(bundleIdentifier: group.bundleIdentifier)
                             },
                             onInstall: {
-                                Task { await vm.installLibraryApp(item) }
+                                Task { await vm.installLibraryApp(latest) }
                             }
                         )
                     }
                     .onDelete { offsets in
-                        vm.removeLibraryApps(at: offsets)
+                        let bundleIDs = offsets.compactMap { groups.indices.contains($0) ? groups[$0].bundleIdentifier : nil }
+                        for bundleID in bundleIDs {
+                            if selectedLibraryApp?.bundleIdentifier == bundleID {
+                                selectedLibraryApp = nil
+                            }
+                            vm.removeLibraryGroup(bundleIdentifier: bundleID)
+                        }
                     }
                 } header: {
-                    Text("\(vm.importedApps.count) \(vm.importedApps.count == 1 ? "App" : "Apps")")
+                    Text("\(groups.count) \(groups.count == 1 ? "App" : "Apps")")
                 } footer: {
                     if !vm.pairingKind.allowsInstall {
                         Text("Import a Remote Pairing file in Settings to install apps from your library.")
@@ -1919,13 +2154,13 @@ struct ContentView: View {
                     Image(systemName: settingsPairingIcon(for: vm.pairingKind))
                         .foregroundStyle(settingsPairingColor(for: vm.pairingKind))
                         .font(.body)
-                    
+
                     Text(settingsPairingTitle(for: vm.pairingKind))
                         .font(.body)
                         .lineLimit(1)
-                    
+
                     Spacer()
-                    
+
                     if vm.hasPairingFile {
                         Button(role: .destructive) {
                             vm.removePairingFile()
@@ -1991,7 +2226,7 @@ struct ContentView: View {
             }
         }
     }
-    
+
     private var pairingStatusButton: some View {
         Button {
             vm.logEvent("Tap pairing -> presenting sheet")
@@ -2188,7 +2423,6 @@ final class InstallViewModel: ObservableObject {
 
     // Library (Apps tab)
     @Published var importedApps: [LibraryAppItem] = []
-    @Published var selectedLibraryItem: LibraryAppItem?
     @Published var isImportingToLibrary = false
     @Published var libraryImportMessage: String?
     @Published var libraryImportError: String?
@@ -2206,6 +2440,24 @@ final class InstallViewModel: ObservableObject {
     private var vpnPollTask: Task<Void, Never>?
     private var vpnBackgroundLoopTask: Task<Void, Never>?
     private var libraryIconsCache: [UUID: UIImage] = [:]
+
+    var groupedLibraryApps: [LibraryAppGroup] {
+        let grouped = Dictionary(grouping: importedApps, by: { $0.bundleIdentifier })
+        return grouped.compactMap { bundleId, items in
+            let sorted = items.sorted(by: isLibraryItemNewer)
+            guard !sorted.isEmpty else { return nil }
+            return LibraryAppGroup(bundleIdentifier: bundleId, versions: sorted)
+        }
+        .sorted { lhs, rhs in
+            let lLatest = lhs.versions.map(\.importedAt).max() ?? .distantPast
+            let rLatest = rhs.versions.map(\.importedAt).max() ?? .distantPast
+            return lLatest > rLatest
+        }
+    }
+
+    func libraryGroup(for bundleIdentifier: String) -> LibraryAppGroup? {
+        groupedLibraryApps.first(where: { $0.bundleIdentifier == bundleIdentifier })
+    }
 
     var hasPairingFile: Bool {
         pairingKind != .none || pairingURL != nil
@@ -2356,14 +2608,7 @@ final class InstallViewModel: ObservableObject {
     func handlePairingImport(_ result: Result<[URL], Error>) {
         switch result {
         case .success(let urls):
-            logEvent("Pairing URLs count: \(urls.count)")
-            for (idx, u) in urls.enumerated() {
-                logEvent("  [\(idx)] name=\(u.lastPathComponent) scheme=\(u.scheme ?? "nil") path=\(u.path)")
-            }
-            guard let src = urls.first else {
-                logEvent("Pairing urls.first is nil")
-                return
-            }
+            guard let src = urls.first else { return }
 
             let ext = src.pathExtension.lowercased()
             guard ext == "mobiledevicepairing" || ext == "plist" else {
@@ -2410,14 +2655,7 @@ final class InstallViewModel: ObservableObject {
     func handleIpaImport(_ result: Result<[URL], Error>) {
         switch result {
         case .success(let urls):
-            logEvent("IPA URLs count: \(urls.count)")
-            for (idx, u) in urls.enumerated() {
-                logEvent("  [\(idx)] name=\(u.lastPathComponent) scheme=\(u.scheme ?? "nil") path=\(u.path)")
-            }
-            guard let src = urls.first else {
-                logEvent("IPA urls.first is nil")
-                return
-            }
+            guard let src = urls.first else { return }
             guard src.pathExtension.lowercased() == "ipa" else {
                 appendLog("Rejected non-IPA file: \(src.lastPathComponent)")
                 return
@@ -2427,7 +2665,6 @@ final class InstallViewModel: ObservableObject {
 
             let scoped = src.startAccessingSecurityScopedResource()
             hasActiveIpaSecurityScope = scoped
-            logEvent("IPA startAccessingSecurityScopedResource -> \(scoped)")
 
             guard Self.isReadableFile(at: src) else {
                 appendLog("Selected IPA is not readable; clearing selection: \(src.lastPathComponent)")
@@ -2535,9 +2772,7 @@ final class InstallViewModel: ObservableObject {
             }
 
         case .failure(let err):
-            if err is CancellationError {
-                return
-            }
+            if err is CancellationError { return }
             let nsErr = err as NSError
             libraryImportError = nsErr.localizedDescription
             appendLog("Library import failed: \(nsErr.localizedDescription)")
@@ -2629,7 +2864,7 @@ final class InstallViewModel: ObservableObject {
         libraryInstallProgress = 0
         libraryInstallLog = ""
 
-        let startLine = "Starting \(action.buttonTitle.lowercased()) for \(item.appName) (\(item.bundleIdentifier))…"
+        let startLine = "Starting \(action.buttonTitle.lowercased()) for \(item.appName) (\(item.bundleIdentifier)) v\(item.formattedVersion)…"
         appendLibraryInstallLog(startLine)
         appendLog(startLine)
 
@@ -2663,7 +2898,7 @@ final class InstallViewModel: ObservableObject {
             libraryImportMessage = doneLine
             appendLibraryInstallLog(doneLine)
             appendLog("Success.")
-            refreshLibraryInstalledStatus(for: item)
+            refreshLibraryInstalledStatuses()
         } else {
             let failLine = "Install failed for \(item.appName) with code \(code)."
             libraryImportError = failLine
@@ -2695,33 +2930,28 @@ final class InstallViewModel: ObservableObject {
         return image
     }
 
-    func removeLibraryApps(at offsets: IndexSet) {
+    func removeLibraryApp(_ item: LibraryAppItem) {
         let fm = FileManager.default
-        let libraryDir = try? Self.libraryDir()
-        let iconsDir = try? Self.libraryIconsDir()
-
-        for index in offsets {
-            guard importedApps.indices.contains(index) else { continue }
-            let item = importedApps[index]
-            if selectedLibraryItem?.id == item.id {
-                selectedLibraryItem = nil
-            }
-            if let libraryDir {
-                let ipaURL = libraryDir.appendingPathComponent(item.storedFileName)
-                try? fm.removeItem(at: ipaURL)
-            }
-            if let iconFileName = item.iconFileName, let iconsDir {
-                let iconURL = iconsDir.appendingPathComponent(iconFileName)
-                try? fm.removeItem(at: iconURL)
-            }
-            libraryIconsCache.removeValue(forKey: item.id)
-            libraryInstalledStatuses.removeValue(forKey: item.id)
-            libraryInstallActions.removeValue(forKey: item.id)
-            libraryInstalledIds.remove(item.id)
+        if let libraryDir = try? Self.libraryDir() {
+            try? fm.removeItem(at: libraryDir.appendingPathComponent(item.storedFileName))
         }
+        if let iconFileName = item.iconFileName, let iconsDir = try? Self.libraryIconsDir() {
+            try? fm.removeItem(at: iconsDir.appendingPathComponent(iconFileName))
+        }
+        libraryIconsCache.removeValue(forKey: item.id)
+        libraryInstalledStatuses.removeValue(forKey: item.id)
+        libraryInstallActions.removeValue(forKey: item.id)
+        libraryInstalledIds.remove(item.id)
 
-        importedApps.remove(atOffsets: offsets)
+        importedApps.removeAll(where: { $0.id == item.id })
         saveLibraryIndex()
+    }
+
+    func removeLibraryGroup(bundleIdentifier: String) {
+        let itemsToRemove = importedApps.filter { $0.bundleIdentifier == bundleIdentifier }
+        for item in itemsToRemove {
+            removeLibraryApp(item)
+        }
     }
 
     private func loadLibraryIndex() {
@@ -2865,9 +3095,6 @@ final class InstallViewModel: ObservableObject {
 
         let pairingPath = pairing.path
         let ipaPath = ipa.path
-        logEvent("pairingPath=\(pairingPath)")
-        logEvent("ipaPath=\(ipaPath)")
-
         let viewModel = self
 
         let code: Int32 = await withCheckedContinuation { cont in
@@ -2908,7 +3135,6 @@ final class InstallViewModel: ObservableObject {
         if hasActiveIpaSecurityScope, let current = ipaURL {
             current.stopAccessingSecurityScopedResource()
             hasActiveIpaSecurityScope = false
-            logEvent("IPA stopAccessingSecurityScopedResource called")
         }
         ipaURL = nil
         ipaMetadata = nil
@@ -2976,23 +3202,17 @@ final class InstallViewModel: ObservableObject {
         log: (String) -> Void
     ) throws -> URL {
         let dest = try appSupportDir().appendingPathComponent(name)
-        log("copyToAppSupport dest=\(dest.path)")
         let fm = FileManager.default
         if fm.fileExists(atPath: dest.path) {
-            log("Removing existing file at dest")
             try fm.removeItem(at: dest)
         }
         let scoped = src.startAccessingSecurityScopedResource()
-        log("startAccessingSecurityScopedResource -> \(scoped)")
         defer {
             if scoped {
                 src.stopAccessingSecurityScopedResource()
-                log("stopAccessingSecurityScopedResource called")
             }
         }
-        log("src fileExists before copy -> \(fm.fileExists(atPath: src.path))")
         try fm.copyItem(at: src, to: dest)
-        log("copyItem succeeded")
         return dest
     }
 }
