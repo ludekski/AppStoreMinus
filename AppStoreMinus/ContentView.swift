@@ -142,6 +142,13 @@ private struct SelectedLibraryApp: Identifiable, Equatable {
     var id: String { bundleIdentifier }
 }
 
+private struct PendingGroupDelete: Identifiable {
+    let bundleIdentifier: String
+    let appName: String
+    let versionCount: Int
+    var id: String { bundleIdentifier }
+}
+
 enum IPAParserError: LocalizedError {
     case unreadableFile
     case invalidZip
@@ -769,6 +776,92 @@ private struct ExpandableStatusPill: View {
     }
 }
 
+private struct SwipeToDeleteRow<Content: View>: View {
+    let onRequestDelete: () -> Void
+    @Binding var resetToken: Int
+    @ViewBuilder let content: () -> Content
+
+    @State private var offsetX: CGFloat = 0
+    @State private var isDeleting = false
+
+    private let deleteThreshold: CGFloat = -96
+    private let revealWidth: CGFloat = 80
+
+    var body: some View {
+        ZStack(alignment: .trailing) {
+            // Destructive action background
+            HStack {
+                Spacer()
+                Button(role: .destructive) {
+                    requestDelete()
+                } label: {
+                    Image(systemName: "trash.fill")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: max(revealWidth, -offsetX))
+                        .frame(maxHeight: .infinity)
+                }
+                .background(Color.red)
+            }
+
+            // Foreground row
+            content()
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color(.secondarySystemBackground))
+                .offset(x: offsetX)
+                .gesture(
+                    DragGesture(minimumDistance: 16, coordinateSpace: .local)
+                        .onChanged { value in
+                            guard !isDeleting else { return }
+                            let dx = value.translation.width
+                            let dy = value.translation.height
+                            // Only capture predominantly horizontal left swipes
+                            guard abs(dx) > abs(dy), dx < 0 else { return }
+                            offsetX = max(dx, -160)
+                        }
+                        .onEnded { value in
+                            guard !isDeleting else { return }
+                            let dx = value.translation.width
+                            if dx <= deleteThreshold {
+                                requestDelete()
+                            } else if dx <= -revealWidth * 0.6 {
+                                withAnimation(.snappy(duration: 0.22)) {
+                                    offsetX = -revealWidth
+                                }
+                            } else {
+                                withAnimation(.snappy(duration: 0.22)) {
+                                    offsetX = 0
+                                }
+                            }
+                        }
+                )
+                .onTapGesture {
+                    if offsetX != 0 {
+                        withAnimation(.snappy(duration: 0.2)) {
+                            offsetX = 0
+                        }
+                    }
+                }
+        }
+        .clipped()
+        .onChange(of: resetToken) { _ in
+            isDeleting = false
+            withAnimation(.snappy(duration: 0.22)) {
+                offsetX = 0
+            }
+        }
+    }
+
+    private func requestDelete() {
+        guard !isDeleting else { return }
+        isDeleting = true
+        withAnimation(.snappy(duration: 0.2)) {
+            offsetX = -revealWidth
+        }
+        onRequestDelete()
+    }
+}
+
 private struct LibraryAppRow: View {
     let item: LibraryAppItem
     let versionCount: Int
@@ -958,6 +1051,9 @@ private enum DetailSheetTab: String, CaseIterable, Identifiable {
 private struct IPADetailSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var selectedTab: DetailSheetTab = .overview
+    @State private var pendingDeleteVersion: LibraryAppItem?
+    @State private var isDeleteVersionAlertPresented = false
+    @State private var swipeResetToken: Int = 0
 
     let metadata: IPAMetadata
     let sourceFileName: String
@@ -1069,6 +1165,22 @@ private struct IPADetailSheet: View {
             .padding(20)
         }
         .background(Color(.systemGroupedBackground))
+        .alert(
+            pendingDeleteVersion.map { "Delete v\($0.formattedVersion)?" } ?? "",
+            isPresented: $isDeleteVersionAlertPresented,
+            presenting: pendingDeleteVersion
+        ) { item in
+            Button("Cancel", role: .cancel) {
+                swipeResetToken += 1
+                pendingDeleteVersion = nil
+            }
+            Button("Delete", role: .destructive) {
+                onDeleteVersion?(item)
+                pendingDeleteVersion = nil
+            }
+        } message: { item in
+            Text("Remove this imported version of \(item.appName) from your local library?")
+        }
     }
 
     @ViewBuilder
@@ -1196,77 +1308,87 @@ private struct IPADetailSheet: View {
                     let itemInstalled = libraryInstalledIds.contains(versionItem.id)
                     let itemCanInstall = canInstallVersion?(versionItem) ?? false
 
-                    VStack(spacing: 8) {
-                        HStack(spacing: 12) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack(spacing: 6) {
-                                    Text("v\(versionItem.version)")
-                                        .font(.headline.weight(.semibold))
-                                        .foregroundStyle(.primary)
+                    SwipeToDeleteRow(
+                        onRequestDelete: {
+                            pendingDeleteVersion = versionItem
+                            isDeleteVersionAlertPresented = true
+                        },
+                        resetToken: $swipeResetToken
+                    ) {
+                        VStack(spacing: 8) {
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack(spacing: 6) {
+                                        Text("v\(versionItem.version)")
+                                            .font(.headline.weight(.semibold))
+                                            .foregroundStyle(.primary)
 
-                                    if !versionItem.buildNumber.isEmpty && versionItem.buildNumber != versionItem.version {
-                                        Text("(\(versionItem.buildNumber))")
-                                            .font(.subheadline)
-                                            .foregroundStyle(.secondary)
+                                        if !versionItem.buildNumber.isEmpty && versionItem.buildNumber != versionItem.version {
+                                            Text("(\(versionItem.buildNumber))")
+                                                .font(.subheadline)
+                                                .foregroundStyle(.secondary)
+                                        }
+
+                                        if isLatest {
+                                            Text("LATEST")
+                                                .font(.caption2.weight(.bold))
+                                                .foregroundStyle(.green)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(Color.green.opacity(0.14))
+                                                .clipShape(Capsule())
+                                        }
                                     }
-                                    
-                                    if isLatest {
-                                        Text("LATEST")
-                                            .font(.caption2.weight(.bold))
-                                            .foregroundStyle(.green)
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .background(Color.green.opacity(0.14))
-                                            .clipShape(Capsule())
+
+                                    Text("\(versionItem.formattedFileSize) • \(versionItem.formattedMinOS)")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+
+                                    Text(versionItem.formattedImportedDate)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+
+                                Spacer(minLength: 4)
+
+                                Button {
+                                    onInstallVersion?(versionItem)
+                                } label: {
+                                    if itemInstalling || itemChecking {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                            .frame(minWidth: 58)
+                                    } else if itemInstalled {
+                                        Text("Installed")
+                                            .font(.subheadline.weight(.semibold))
+                                    } else {
+                                        Text(itemAction.buttonTitle)
+                                            .font(.subheadline.weight(.semibold))
                                     }
                                 }
-                                
-                                Text("\(versionItem.formattedFileSize) • \(versionItem.formattedMinOS)")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                                
-                                Text(versionItem.formattedImportedDate)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
+                                .buttonStyle(.borderedProminent)
+                                .tint(itemInstalled ? .green : .accentColor)
+                                .clipShape(Capsule())
+                                .disabled(!itemCanInstall || itemInstalling || itemChecking || itemInstalled)
                             }
-                            
-                            Spacer(minLength: 4)
-                            
-                            Button {
-                                onInstallVersion?(versionItem)
-                            } label: {
-                                if itemInstalling || itemChecking {
-                                    ProgressView()
-                                        .controlSize(.small)
-                                        .frame(minWidth: 58)
-                                } else if itemInstalled {
-                                    Text("Installed")
-                                        .font(.subheadline.weight(.semibold))
-                                } else {
-                                    Text(itemAction.buttonTitle)
-                                        .font(.subheadline.weight(.semibold))
-                                }
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .tint(itemInstalled ? .green : .accentColor)
-                            .clipShape(Capsule())
-                            .disabled(!itemCanInstall || itemInstalling || itemChecking || itemInstalled)
-                        }
 
-                        if itemInstalling {
-                            ProgressView(value: Double(libraryInstallProgress), total: 100)
+                            if itemInstalling {
+                                ProgressView(value: Double(libraryInstallProgress), total: 100)
+                            }
                         }
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 12)
-                    .contextMenu {
-                        if let onDeleteVersion {
-                            Button(role: .destructive) {
-                                onDeleteVersion(versionItem)
-                            } label: {
-                                Label("Delete Version", systemImage: "trash")
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 12)
+                        .contentShape(Rectangle())
+                        .contextMenu {
+                            if onDeleteVersion != nil {
+                                Button(role: .destructive) {
+                                    pendingDeleteVersion = versionItem
+                                    isDeleteVersionAlertPresented = true
+                                } label: {
+                                    Label("Delete Version", systemImage: "trash")
+                                }
                             }
                         }
                     }
@@ -1681,6 +1803,8 @@ struct ContentView: View {
     @State private var activeImporter: ActiveImporter?
     @State private var showingDetailSheet = false
     @State private var selectedLibraryApp: SelectedLibraryApp?
+    @State private var pendingGroupDelete: PendingGroupDelete?
+    @State private var isGroupDeleteAlertPresented = false
     @State private var isPairingExpanded = false
     @State private var isVpnExpanded = false
     @State private var pairingCollapseTask: Task<Void, Never>?
@@ -1807,6 +1931,35 @@ struct ContentView: View {
                     detailView
                 }
             }
+        }
+        .alert(
+            pendingGroupDelete.map { "Delete \($0.appName)?" } ?? "",
+            isPresented: $isGroupDeleteAlertPresented,
+            presenting: pendingGroupDelete
+        ) { pending in
+            Button("Cancel", role: .cancel) {
+                pendingGroupDelete = nil
+            }
+            Button("Delete", role: .destructive) {
+                let pending = pendingGroupDelete
+                pendingGroupDelete = nil
+                DispatchQueue.main.async {
+                    withAnimation(.easeInOut(duration: 0.3)) {
+                        if selectedLibraryApp?.bundleIdentifier == pending?.bundleIdentifier {
+                            selectedLibraryApp = nil
+                        }
+                        if let pending {
+                            vm.removeLibraryGroup(bundleIdentifier: pending.bundleIdentifier)
+                        }
+                    }
+                }
+            }
+        } message: { pending in
+            Text(
+                pending.versionCount > 1
+                    ? "Remove all \(pending.versionCount) imported versions from your local library?"
+                    : "Remove this imported app from your local library?"
+            )
         }
     }
 
@@ -1955,6 +2108,93 @@ struct ContentView: View {
         .accessibilityLabel("Import IPA to Apps library")
     }
 
+    private var hasLibraryBannerContent: Bool {
+        vm.isImportingToLibrary ||
+        vm.libraryInstallingId != nil ||
+        vm.libraryInstallProgress > 0 ||
+        vm.libraryImportMessage != nil ||
+        vm.libraryImportError != nil
+    }
+
+    @ViewBuilder
+    private var libraryStatusBanner: some View {
+        VStack(spacing: 8) {
+            if vm.isImportingToLibrary {
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text("Importing and parsing IPA…")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .padding(12)
+                .background(Color(.secondarySystemBackground))
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+
+            if vm.libraryInstallingId != nil || vm.libraryInstallProgress > 0 {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(vm.libraryInstallingId != nil ? "Installing from library…" : "Install progress")
+                            .font(.caption.weight(.medium))
+                        Spacer()
+                        Text("\(vm.libraryInstallProgress)%")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    ProgressView(value: Double(vm.libraryInstallProgress), total: 100)
+                }
+                .padding(12)
+                .background(Color(.secondarySystemBackground))
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+
+            if let message = vm.libraryImportMessage {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                    Text(message)
+                        .font(.caption)
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    Button {
+                        vm.libraryImportMessage = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(12)
+                .background(Color(.secondarySystemBackground))
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+
+            if let error = vm.libraryImportError {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                    Spacer()
+                    Button {
+                        vm.libraryImportError = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(12)
+                .background(Color(.secondarySystemBackground))
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+        }
+    }
+
     @ViewBuilder
     private var appsContent: some View {
         let groups = vm.groupedLibraryApps
@@ -1994,137 +2234,84 @@ struct ContentView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color(.systemGroupedBackground))
         } else {
-            List {
-                if vm.isImportingToLibrary {
-                    Section {
-                        HStack(spacing: 10) {
-                            ProgressView()
-                            Text("Importing and parsing IPA…")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(.vertical, 4)
-                    }
+            VStack(spacing: 0) {
+                if hasLibraryBannerContent {
+                    libraryStatusBanner
+                        .padding(.horizontal)
+                        .padding(.top, 10)
+                        .padding(.bottom, 6)
+                        .background(Color(.systemGroupedBackground))
                 }
 
-                if vm.libraryInstallingId != nil || vm.libraryInstallProgress > 0 {
-                    Section {
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack {
-                                Text(vm.libraryInstallingId != nil ? "Installing from library…" : "Install progress")
-                                    .font(.caption.weight(.medium))
-                                Spacer()
-                                Text("\(vm.libraryInstallProgress)%")
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                            }
-                            ProgressView(value: Double(vm.libraryInstallProgress), total: 100)
-                        }
-                        .padding(.vertical, 2)
-                    }
-                }
-
-                if let message = vm.libraryImportMessage {
-                    Section {
-                        HStack(spacing: 8) {
-                            Image(systemName: "checkmark.circle.fill")
-                                .foregroundStyle(.green)
-                            Text(message)
-                                .font(.caption)
-                                .foregroundStyle(.primary)
-                            Spacer()
-                            Button {
-                                vm.libraryImportMessage = nil
-                            } label: {
-                                Image(systemName: "xmark")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(.secondary)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-
-                if let error = vm.libraryImportError {
-                    Section {
-                        HStack(spacing: 8) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.red)
-                            Text(error)
-                                .font(.caption)
-                                .foregroundStyle(.red)
-                            Spacer()
-                            Button {
-                                vm.libraryImportError = nil
-                            } label: {
-                                Image(systemName: "xmark")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(.secondary)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-
-                Section {
-                    ForEach(groups) { group in
-                        let latest = group.latest
-                        LibraryAppRow(
-                            item: latest,
-                            versionCount: group.versions.count,
-                            icon: vm.libraryIcon(for: latest),
-                            installedVersionText: vm.libraryInstalledVersionSummary(for: latest),
-                            installAction: vm.libraryInstallActions[latest.id] ?? .install,
-                            isChecking: vm.libraryCheckingIds.contains(latest.id),
-                            isInstalling: vm.libraryInstallingId == latest.id,
-                            isInstalled: vm.libraryInstalledIds.contains(latest.id),
-                            canInstall: vm.canInstallLibraryItem(latest),
-                            onTapRow: {
-                                selectedLibraryApp = SelectedLibraryApp(bundleIdentifier: group.bundleIdentifier)
-                            },
-                            onInstall: {
-                                Task { await vm.installLibraryApp(latest) }
-                            }
-                        )
-                    }
-                    .onDelete { offsets in
-                        let bundleIDs = offsets.compactMap { groups.indices.contains($0) ? groups[$0].bundleIdentifier : nil }
-                        for bundleID in bundleIDs {
-                            if selectedLibraryApp?.bundleIdentifier == bundleID {
-                                selectedLibraryApp = nil
-                            }
-                            vm.removeLibraryGroup(bundleIdentifier: bundleID)
-                        }
-                    }
-                } header: {
-                    Text("\(groups.count) \(groups.count == 1 ? "App" : "Apps")")
-                } footer: {
-                    if !vm.pairingKind.allowsInstall {
-                        Text("Import a Remote Pairing file in Settings to install apps from your library.")
-                    }
-                }
-
-                if !vm.libraryInstallLog.isEmpty {
-                    Section {
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack {
-                                Text("Install Log")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                                if vm.libraryInstallingId == nil {
-                                    Button("Clear") {
-                                        vm.libraryInstallLog = ""
+                if !groups.isEmpty || !vm.libraryInstallLog.isEmpty {
+                    List {
+                        if !groups.isEmpty {
+                            Section {
+                                ForEach(groups) { group in
+                                    let latest = group.latest
+                                    LibraryAppRow(
+                                        item: latest,
+                                        versionCount: group.versions.count,
+                                        icon: vm.libraryIcon(for: latest),
+                                        installedVersionText: vm.libraryInstalledVersionSummary(for: latest),
+                                        installAction: vm.libraryInstallActions[latest.id] ?? .install,
+                                        isChecking: vm.libraryCheckingIds.contains(latest.id),
+                                        isInstalling: vm.libraryInstallingId == latest.id,
+                                        isInstalled: vm.libraryInstalledIds.contains(latest.id),
+                                        canInstall: vm.canInstallLibraryItem(latest),
+                                        onTapRow: {
+                                            selectedLibraryApp = SelectedLibraryApp(bundleIdentifier: group.bundleIdentifier)
+                                        },
+                                        onInstall: {
+                                            Task { await vm.installLibraryApp(latest) }
+                                        }
+                                    )
+                                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                        Button {
+                                            pendingGroupDelete = PendingGroupDelete(
+                                                bundleIdentifier: group.bundleIdentifier,
+                                                appName: group.latest.appName,
+                                                versionCount: group.versions.count
+                                            )
+                                            isGroupDeleteAlertPresented = true
+                                        } label: {
+                                            Label("Delete", systemImage: "trash")
+                                        }
+                                        .tint(.red)
                                     }
-                                    .font(.caption2)
+                                }
+                            } header: {
+                                Text("\(groups.count) \(groups.count == 1 ? "App" : "Apps")")
+                            } footer: {
+                                if !vm.pairingKind.allowsInstall {
+                                    Text("Import a Remote Pairing file in Settings to install apps from your library.")
                                 }
                             }
-                            Text(vm.libraryInstallLog)
-                                .font(.system(.caption2, design: .monospaced))
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .textSelection(.enabled)
                         }
-                        .padding(.vertical, 2)
+
+                        if !vm.libraryInstallLog.isEmpty {
+                            Section {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack {
+                                        Text("Install Log")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(.secondary)
+                                        Spacer()
+                                        if vm.libraryInstallingId == nil {
+                                            Button("Clear") {
+                                                vm.libraryInstallLog = ""
+                                            }
+                                            .font(.caption2)
+                                        }
+                                    }
+                                    Text(vm.libraryInstallLog)
+                                        .font(.system(.caption2, design: .monospaced))
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .textSelection(.enabled)
+                                }
+                                .padding(.vertical, 2)
+                            }
+                        }
                     }
                 }
             }
@@ -2949,9 +3136,28 @@ final class InstallViewModel: ObservableObject {
 
     func removeLibraryGroup(bundleIdentifier: String) {
         let itemsToRemove = importedApps.filter { $0.bundleIdentifier == bundleIdentifier }
+        guard !itemsToRemove.isEmpty else { return }
+
+        let fm = FileManager.default
+        let libraryDir = try? Self.libraryDir()
+        let iconsDir = try? Self.libraryIconsDir()
+        let idsToRemove = Set(itemsToRemove.map(\.id))
+
         for item in itemsToRemove {
-            removeLibraryApp(item)
+            if let libraryDir {
+                try? fm.removeItem(at: libraryDir.appendingPathComponent(item.storedFileName))
+            }
+            if let iconFileName = item.iconFileName, let iconsDir {
+                try? fm.removeItem(at: iconsDir.appendingPathComponent(iconFileName))
+            }
+            libraryIconsCache.removeValue(forKey: item.id)
+            libraryInstalledStatuses.removeValue(forKey: item.id)
+            libraryInstallActions.removeValue(forKey: item.id)
+            libraryInstalledIds.remove(item.id)
         }
+
+        importedApps.removeAll { idsToRemove.contains($0.id) }
+        saveLibraryIndex()
     }
 
     private func loadLibraryIndex() {
