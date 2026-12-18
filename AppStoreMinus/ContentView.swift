@@ -137,6 +137,22 @@ struct LibraryAppGroup: Identifiable, Equatable {
     var latest: LibraryAppItem { versions[0] }
 }
 
+enum LibrarySortCategory: String, CaseIterable, Identifiable {
+    case date
+    case size
+    case name
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .date: return "Date"
+        case .size: return "Size"
+        case .name: return "Name"
+        }
+    }
+}
+
 private struct SelectedLibraryApp: Identifiable, Equatable {
     let bundleIdentifier: String
     var id: String { bundleIdentifier }
@@ -1825,6 +1841,8 @@ struct ContentView: View {
     @State private var pendingGroupDelete: PendingGroupDelete?
     @State private var isGroupDeleteAlertPresented = false
     @State private var appsSearchText = ""
+    @AppStorage("librarySortCategory") private var librarySortCategory: LibrarySortCategory = .date
+    @AppStorage("librarySortAscending") private var librarySortAscending = false
     @State private var isPairingExpanded = false
     @State private var isVpnExpanded = false
     @State private var pairingCollapseTask: Task<Void, Never>?
@@ -2242,10 +2260,57 @@ struct ContentView: View {
         }
     }
 
+    private func defaultAscending(for category: LibrarySortCategory) -> Bool {
+        category == .name
+    }
+
+    private func selectSortCategory(_ category: LibrarySortCategory) {
+        if librarySortCategory == category {
+            librarySortAscending.toggle()
+        } else {
+            librarySortCategory = category
+            librarySortAscending = defaultAscending(for: category)
+        }
+    }
+
+    private func sortedLibraryGroups(_ groups: [LibraryAppGroup]) -> [LibraryAppGroup] {
+        groups.sorted { lhs, rhs in
+            let result: Bool
+            switch librarySortCategory {
+            case .date:
+                let lDate = lhs.versions.map(\.importedAt).max() ?? .distantPast
+                let rDate = rhs.versions.map(\.importedAt).max() ?? .distantPast
+                if lDate == rDate {
+                    result = lhs.latest.appName.localizedCaseInsensitiveCompare(rhs.latest.appName) == .orderedAscending
+                } else {
+                    result = librarySortAscending ? (lDate < rDate) : (lDate > rDate)
+                }
+            case .size:
+                let lSize = lhs.latest.fileSizeBytes
+                let rSize = rhs.latest.fileSizeBytes
+                if lSize == rSize {
+                    result = lhs.latest.appName.localizedCaseInsensitiveCompare(rhs.latest.appName) == .orderedAscending
+                } else {
+                    result = librarySortAscending ? (lSize < rSize) : (lSize > rSize)
+                }
+            case .name:
+                let cmp = lhs.latest.appName.localizedCaseInsensitiveCompare(rhs.latest.appName)
+                if cmp == .orderedSame {
+                    let lDate = lhs.latest.importedAt
+                    let rDate = rhs.latest.importedAt
+                    result = lDate > rDate
+                } else {
+                    result = librarySortAscending ? (cmp == .orderedAscending) : (cmp == .orderedDescending)
+                }
+            }
+            return result
+        }
+    }
+
     @ViewBuilder
     private var appsContent: some View {
         let allGroups = vm.groupedLibraryApps
-        let groups = filteredLibraryGroups
+        let groups = sortedLibraryGroups(filteredLibraryGroups)
         let isSearching = !appsSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
         if allGroups.isEmpty && !vm.isImportingToLibrary {
@@ -2355,11 +2420,53 @@ struct ContentView: View {
                                     }
                                 }
                             } header: {
-                                if isSearching {
-                                    Text("\(groups.count) of \(allGroups.count) Apps")
-                                } else {
-                                    Text("\(groups.count) \(groups.count == 1 ? "App" : "Apps")")
+                                HStack {
+                                    if isSearching {
+                                        Text("\(groups.count) of \(allGroups.count) Apps")
+                                    } else {
+                                        Text("\(groups.count) \(groups.count == 1 ? "App" : "Apps")")
+                                    }
+
+                                    Spacer()
+
+                                    Menu {
+                                        ForEach(LibrarySortCategory.allCases) { category in
+                                            let isActive = librarySortCategory == category
+                                            let directionLabel: String = {
+                                                switch category {
+                                                case .date:
+                                                    return isActive && librarySortAscending ? "Oldest First" : "Newest First"
+                                                case .size:
+                                                    return isActive && librarySortAscending ? "Smallest First" : "Largest First"
+                                                case .name:
+                                                    return isActive && !librarySortAscending ? "Z–A" : "A–Z"
+                                                }
+                                            }()
+
+                                            Button {
+                                                selectSortCategory(category)
+                                            } label: {
+                                                HStack {
+                                                    Text("\(category.title) (\(directionLabel))")
+                                                    if isActive {
+                                                        Image(systemName: librarySortAscending ? "chevron.up" : "chevron.down")
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } label: {
+                                        Image(systemName: "line.3.horizontal.decrease.circle")
+                                            .font(.title3)
+                                            .imageScale(.large)
+                                            .foregroundStyle(.primary)
+                                            .frame(width: 44, height: 44, alignment: .trailing)
+                                            .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .padding(.trailing, -10)
+                                    .accessibilityLabel("Sort apps")
                                 }
+                                .textCase(nil)
                             } footer: {
                                 if !vm.pairingKind.allowsInstall {
                                     Text("Import a Remote Pairing file in Settings to install apps from your library.")
