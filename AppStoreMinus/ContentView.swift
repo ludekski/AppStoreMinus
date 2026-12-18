@@ -1823,6 +1823,448 @@ private struct DocumentPickerRepresentable: UIViewControllerRepresentable {
     }
 }
 
+// MARK: - Native UITableView Bridge (Two-Finger Pan-to-Select)
+
+private struct LibraryTableViewRepresentable: UIViewControllerRepresentable {
+    let groups: [LibraryAppGroup]
+    let totalGroupCount: Int
+    let isSearching: Bool
+    let pairingAllowsInstall: Bool
+    let showLog: Bool
+    let installLog: String
+    let isInstallingAny: Bool
+    let sortCategory: LibrarySortCategory
+    let sortAscending: Bool
+    @Binding var isEditing: Bool
+    @Binding var selectedBundleIds: Set<String>
+    @ObservedObject var vm: InstallViewModel
+
+    let onSelectSortCategory: (LibrarySortCategory) -> Void
+    let onTapRow: (LibraryAppGroup) -> Void
+    let onInstall: (LibraryAppItem) -> Void
+    let onRequestDeleteGroup: (LibraryAppGroup) -> Void
+    let onClearLog: () -> Void
+
+    func makeUIViewController(context: Context) -> LibraryTableViewController {
+        let vc = LibraryTableViewController(style: .insetGrouped)
+        vc.coordinator = context.coordinator
+        return vc
+    }
+
+    func updateUIViewController(_ vc: LibraryTableViewController, context: Context) {
+        context.coordinator.parent = self
+        vc.apply(
+            groups: groups,
+            totalGroupCount: totalGroupCount,
+            isSearching: isSearching,
+            pairingAllowsInstall: pairingAllowsInstall,
+            showLog: showLog,
+            installLog: installLog,
+            isInstallingAny: isInstallingAny,
+            sortCategory: sortCategory,
+            sortAscending: sortAscending,
+            isEditing: isEditing,
+            selectedBundleIds: selectedBundleIds
+        )
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    final class Coordinator: NSObject, UITableViewDelegate {
+        var parent: LibraryTableViewRepresentable
+
+        init(parent: LibraryTableViewRepresentable) {
+            self.parent = parent
+        }
+
+        // Native two-finger pan-to-select (enters edit mode automatically if not already editing)
+        func tableView(_ tableView: UITableView, shouldBeginMultipleSelectionInteractionAt indexPath: IndexPath) -> Bool {
+            guard indexPath.section == 0, indexPath.row < parent.groups.count else { return false }
+            return true
+        }
+
+        func tableView(_ tableView: UITableView, didBeginMultipleSelectionInteractionAt indexPath: IndexPath) {
+            if !tableView.isEditing {
+                tableView.setEditing(true, animated: true)
+            }
+            if !parent.isEditing {
+                DispatchQueue.main.async {
+                    self.parent.isEditing = true
+                }
+            }
+        }
+
+        func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+            guard indexPath.section == 0, indexPath.row < parent.groups.count else {
+                tableView.deselectRow(at: indexPath, animated: false)
+                return
+            }
+            let group = parent.groups[indexPath.row]
+            if tableView.isEditing {
+                parent.selectedBundleIds.insert(group.bundleIdentifier)
+            } else {
+                tableView.deselectRow(at: indexPath, animated: true)
+                parent.onTapRow(group)
+            }
+        }
+
+        func tableView(_ tableView: UITableView, didDeselectRowAt indexPath: IndexPath) {
+            guard indexPath.section == 0, indexPath.row < parent.groups.count else { return }
+            let group = parent.groups[indexPath.row]
+            if tableView.isEditing {
+                parent.selectedBundleIds.remove(group.bundleIdentifier)
+            }
+        }
+
+        func tableView(
+            _ tableView: UITableView,
+            trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath
+        ) -> UISwipeActionsConfiguration? {
+            guard !tableView.isEditing, indexPath.section == 0, indexPath.row < parent.groups.count else {
+                return nil
+            }
+            let group = parent.groups[indexPath.row]
+            let deleteAction = UIContextualAction(style: .destructive, title: "Delete") { [weak self] _, _, completion in
+                self?.parent.onRequestDeleteGroup(group)
+                completion(true)
+            }
+            deleteAction.image = UIImage(systemName: "trash")
+            return UISwipeActionsConfiguration(actions: [deleteAction])
+        }
+
+        func makeHeaderView(for section: Int) -> UIView? {
+            guard section == 0 else { return nil }
+            let isEditing = self.parent.isEditing
+            let selectedCount = self.parent.selectedBundleIds.count
+            let isSearching = self.parent.isSearching
+            let groupCount = self.parent.groups.count
+            let totalCount = self.parent.totalGroupCount
+            let sortCategory = self.parent.sortCategory
+            let sortAscending = self.parent.sortAscending
+            let onSelectSortCategory = self.parent.onSelectSortCategory
+
+            let headerContent = HStack {
+                if isEditing {
+                    Text("\(selectedCount) Selected")
+                } else if isSearching {
+                    Text("\(groupCount) of \(totalCount) Apps")
+                } else {
+                    Text("\(groupCount) \(groupCount == 1 ? "App" : "Apps")")
+                }
+
+                Spacer()
+
+                if isEditing {
+                    Button {
+                        self.parent.isEditing = false
+                        self.parent.selectedBundleIds.removeAll()
+                    } label: {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.title3)
+                            .imageScale(.large)
+                            .foregroundStyle(Color.accentColor)
+                            .frame(width: 44, height: 44, alignment: .trailing)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.trailing, -10)
+                    .accessibilityLabel("Done selecting apps")
+                } else {
+                    Menu {
+                        Button {
+                            self.parent.selectedBundleIds.removeAll()
+                            self.parent.isEditing = true
+                        } label: {
+                            Label("Select", systemImage: "checkmark.circle")
+                        }
+
+                        Divider()
+
+                        ForEach(LibrarySortCategory.allCases) { category in
+                            let isActive = sortCategory == category
+                            let directionLabel: String = {
+                                switch category {
+                                case .date:
+                                    return isActive && sortAscending ? "Oldest First" : "Newest First"
+                                case .size:
+                                    return isActive && sortAscending ? "Smallest First" : "Largest First"
+                                case .name:
+                                    return isActive && !sortAscending ? "Z–A" : "A–Z"
+                                }
+                            }()
+
+                            Button {
+                                onSelectSortCategory(category)
+                            } label: {
+                                HStack {
+                                    Text("\(category.title) (\(directionLabel))")
+                                    if isActive {
+                                        Image(systemName: sortAscending ? "chevron.up" : "chevron.down")
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                            .font(.title3)
+                            .imageScale(.large)
+                            .foregroundStyle(.primary)
+                            .frame(width: 44, height: 44, alignment: .trailing)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.trailing, -10)
+                    .accessibilityLabel("App actions and sort")
+                }
+            }
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            .textCase(nil)
+
+            let header = UITableViewHeaderFooterView()
+            if #available(iOS 16, *) {
+                header.contentConfiguration = UIHostingConfiguration { headerContent }
+                    .margins(.vertical, 0)
+            } else {
+                let host = UIHostingController(rootView: headerContent)
+                host.view.backgroundColor = .clear
+                host.view.translatesAutoresizingMaskIntoConstraints = false
+                header.contentView.addSubview(host.view)
+                NSLayoutConstraint.activate([
+                    host.view.leadingAnchor.constraint(equalTo: header.contentView.leadingAnchor, constant: 16),
+                    host.view.trailingAnchor.constraint(equalTo: header.contentView.trailingAnchor, constant: -16),
+                    host.view.topAnchor.constraint(equalTo: header.contentView.topAnchor),
+                    host.view.bottomAnchor.constraint(equalTo: header.contentView.bottomAnchor)
+                ])
+            }
+            return header
+        }
+
+        func tableView(_ tableView: UITableView, viewForHeaderInSection section: Int) -> UIView? {
+            makeHeaderView(for: section)
+        }
+
+        func tableView(_ tableView: UITableView, viewForFooterInSection section: Int) -> UIView? {
+            guard section == 0, !parent.pairingAllowsInstall else { return nil }
+            let footerView = Text("Import a Remote Pairing file in Settings to install apps from your library.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+
+            let footer = UITableViewHeaderFooterView()
+            if #available(iOS 16, *) {
+                footer.contentConfiguration = UIHostingConfiguration { footerView }
+            } else {
+                let host = UIHostingController(rootView: footerView)
+                host.view.backgroundColor = .clear
+                host.view.translatesAutoresizingMaskIntoConstraints = false
+                footer.contentView.addSubview(host.view)
+                NSLayoutConstraint.activate([
+                    host.view.leadingAnchor.constraint(equalTo: footer.contentView.leadingAnchor, constant: 16),
+                    host.view.trailingAnchor.constraint(equalTo: footer.contentView.trailingAnchor, constant: -16),
+                    host.view.topAnchor.constraint(equalTo: footer.contentView.topAnchor, constant: 4),
+                    host.view.bottomAnchor.constraint(equalTo: footer.contentView.bottomAnchor, constant: -4)
+                ])
+            }
+            return footer
+        }
+    }
+}
+
+private enum LibraryTableSection: Int, Hashable, Sendable {
+    case apps = 0
+    case log = 1
+}
+
+private enum LibraryTableItem: Sendable {
+    case app(String) // bundleIdentifier
+    case log
+}
+
+extension LibraryTableItem: nonisolated Equatable {}
+extension LibraryTableItem: nonisolated Hashable {}
+
+private final class LibraryTableViewController: UITableViewController {
+    weak var coordinator: LibraryTableViewRepresentable.Coordinator?
+
+    private var dataSource: UITableViewDiffableDataSource<LibraryTableSection, LibraryTableItem>!
+    private var currentGroups: [LibraryAppGroup] = []
+    private var currentInstallLog: String = ""
+    private var currentShowLog: Bool = false
+    private var currentIsInstallingAny: Bool = false
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        tableView.allowsMultipleSelectionDuringEditing = true
+        tableView.delegate = coordinator
+        tableView.register(UITableViewCell.self, forCellReuseIdentifier: "LibraryCell")
+
+        dataSource = UITableViewDiffableDataSource<LibraryTableSection, LibraryTableItem>(tableView: tableView) {
+            [weak self] (tableView: UITableView, indexPath: IndexPath, item: LibraryTableItem) -> UITableViewCell? in
+            let cell = tableView.dequeueReusableCell(withIdentifier: "LibraryCell", for: indexPath)
+            self?.configure(cell: cell, at: indexPath, for: item)
+            return cell
+        }
+    }
+
+    private func configure(cell: UITableViewCell, at indexPath: IndexPath, for item: LibraryTableItem) {
+        guard let coordinator else { return }
+
+        switch item {
+        case .app(let bundleId):
+            guard let group = currentGroups.first(where: { $0.bundleIdentifier == bundleId }) else {
+                return
+            }
+            let latest = group.latest
+            let vm = coordinator.parent.vm
+            guard let tableView = self.tableView else { return }
+            let isEditing = tableView.isEditing
+
+            let rowView = LibraryAppRow(
+                item: latest,
+                versionCount: group.versions.count,
+                icon: vm.libraryIcon(for: latest),
+                installedVersionText: vm.libraryInstalledVersionSummary(for: latest),
+                catalogBadge: vm.libraryCatalogBadges[group.bundleIdentifier],
+                installAction: vm.libraryInstallActions[latest.id] ?? .install,
+                isChecking: vm.libraryCheckingIds.contains(latest.id),
+                isInstalling: vm.libraryInstallingId == latest.id,
+                isInstalled: vm.libraryInstalledIds.contains(latest.id),
+                canInstall: !isEditing && vm.canInstallLibraryItem(latest),
+                onTapRow: {
+                    if isEditing {
+                        let ip = tableView.indexPath(for: cell) ?? indexPath
+                        if cell.isSelected {
+                            tableView.deselectRow(at: ip, animated: true)
+                            coordinator.parent.selectedBundleIds.remove(bundleId)
+                        } else {
+                            tableView.selectRow(at: ip, animated: true, scrollPosition: .none)
+                            coordinator.parent.selectedBundleIds.insert(bundleId)
+                        }
+                    } else {
+                        coordinator.parent.onTapRow(group)
+                    }
+                },
+                onInstall: {
+                    coordinator.parent.onInstall(latest)
+                }
+            )
+
+            applyHosting(rowView, to: cell, verticalMargin: 6)
+
+        case .log:
+            cell.selectionStyle = .none
+            let logText = currentInstallLog
+            let canClear = !currentIsInstallingAny
+            let logView = VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Install Log")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if canClear {
+                        Button("Clear") {
+                            coordinator.parent.onClearLog()
+                        }
+                        .font(.caption2)
+                    }
+                }
+                Text(logText)
+                    .font(.system(.caption2, design: .monospaced))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
+            }
+            .padding(.vertical, 2)
+
+            applyHosting(logView, to: cell, verticalMargin: 4)
+        }
+    }
+
+    private func applyHosting<Content: View>(_ content: Content, to cell: UITableViewCell, verticalMargin: CGFloat) {
+        if #available(iOS 16, *) {
+            cell.contentConfiguration = UIHostingConfiguration { content }
+                .margins(.vertical, verticalMargin)
+        } else {
+            cell.contentView.subviews.forEach { $0.removeFromSuperview() }
+            let host = UIHostingController(rootView: content)
+            host.view.backgroundColor = .clear
+            host.view.translatesAutoresizingMaskIntoConstraints = false
+            cell.contentView.addSubview(host.view)
+            NSLayoutConstraint.activate([
+                host.view.leadingAnchor.constraint(equalTo: cell.contentView.leadingAnchor, constant: 16),
+                host.view.trailingAnchor.constraint(equalTo: cell.contentView.trailingAnchor, constant: -16),
+                host.view.topAnchor.constraint(equalTo: cell.contentView.topAnchor, constant: verticalMargin),
+                host.view.bottomAnchor.constraint(equalTo: cell.contentView.bottomAnchor, constant: -verticalMargin)
+            ])
+        }
+    }
+
+    private func reconfigureVisibleCells() {
+        for indexPath in tableView.indexPathsForVisibleRows ?? [] {
+            guard let item = dataSource.itemIdentifier(for: indexPath),
+                  let cell = tableView.cellForRow(at: indexPath) else { continue }
+            configure(cell: cell, at: indexPath, for: item)
+        }
+    }
+
+    func apply(
+        groups: [LibraryAppGroup],
+        totalGroupCount: Int,
+        isSearching: Bool,
+        pairingAllowsInstall: Bool,
+        showLog: Bool,
+        installLog: String,
+        isInstallingAny: Bool,
+        sortCategory: LibrarySortCategory,
+        sortAscending: Bool,
+        isEditing: Bool,
+        selectedBundleIds: Set<String>
+    ) {
+        currentGroups = groups
+        currentShowLog = showLog
+        currentInstallLog = installLog
+        currentIsInstallingAny = isInstallingAny
+
+        if tableView.isEditing != isEditing {
+            tableView.setEditing(isEditing, animated: true)
+        }
+
+        var snapshot = NSDiffableDataSourceSnapshot<LibraryTableSection, LibraryTableItem>()
+        if !groups.isEmpty {
+            snapshot.appendSections([LibraryTableSection.apps])
+            snapshot.appendItems(groups.map { LibraryTableItem.app($0.bundleIdentifier) }, toSection: LibraryTableSection.apps)
+        }
+        if showLog && !installLog.isEmpty {
+            snapshot.appendSections([LibraryTableSection.log])
+            snapshot.appendItems([LibraryTableItem.log], toSection: LibraryTableSection.log)
+        }
+        dataSource.apply(snapshot, animatingDifferences: true) { [weak self] in
+            self?.reconfigureVisibleCells()
+        }
+
+        if tableView.isEditing {
+            for (row, group) in groups.enumerated() {
+                let ip = IndexPath(row: row, section: 0)
+                let shouldBeSelected = selectedBundleIds.contains(group.bundleIdentifier)
+                let isSelected = tableView.indexPathsForSelectedRows?.contains(ip) ?? false
+                if shouldBeSelected && !isSelected {
+                    tableView.selectRow(at: ip, animated: false, scrollPosition: .none)
+                } else if !shouldBeSelected && isSelected {
+                    tableView.deselectRow(at: ip, animated: false)
+                }
+            }
+        }
+
+        if let header = tableView.headerView(forSection: 0),
+           let updated = coordinator?.makeHeaderView(for: 0) as? UITableViewHeaderFooterView {
+            if #available(iOS 16, *) {
+                header.contentConfiguration = updated.contentConfiguration
+            }
+        }
+    }
+}
+
 // MARK: - Main view
 
 private enum AppTab: Hashable {
@@ -1833,6 +2275,7 @@ private enum AppTab: Hashable {
 
 struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @StateObject private var vm = InstallViewModel()
     @State private var selectedTab: AppTab = .install
     @State private var activeImporter: ActiveImporter?
@@ -1840,6 +2283,9 @@ struct ContentView: View {
     @State private var selectedLibraryApp: SelectedLibraryApp?
     @State private var pendingGroupDelete: PendingGroupDelete?
     @State private var isGroupDeleteAlertPresented = false
+    @State private var isAppsEditMode = false
+    @State private var selectedAppBundleIds: Set<String> = []
+    @State private var isBulkDeleteAlertPresented = false
     @State private var appsSearchText = ""
     @AppStorage("librarySortCategory") private var librarySortCategory: LibrarySortCategory = .date
     @AppStorage("librarySortAscending") private var librarySortAscending = false
@@ -1847,6 +2293,15 @@ struct ContentView: View {
     @State private var isVpnExpanded = false
     @State private var pairingCollapseTask: Task<Void, Never>?
     @State private var vpnCollapseTask: Task<Void, Never>?
+
+    private var isPadLayout: Bool {
+        horizontalSizeClass == .regular
+    }
+
+    private func exitAppsEditMode() {
+        isAppsEditMode = false
+        selectedAppBundleIds.removeAll()
+    }
 
     var body: some View {
         TabView(selection: $selectedTab) {
@@ -1871,6 +2326,12 @@ struct ContentView: View {
         .onChange(of: scenePhase) { newPhase in
             if newPhase == .active {
                 vm.refreshVpnStatus(reason: "foreground")
+            }
+        }
+        .onChange(of: selectedTab) { newTab in
+            if newTab != .apps {
+                exitAppsEditMode()
+                appsSearchText = ""
             }
         }
         .onChange(of: appsSearchText) { query in
@@ -2382,121 +2843,99 @@ struct ContentView: View {
                 }
 
                 if !groups.isEmpty || (vm.showLog && !vm.libraryInstallLog.isEmpty) {
-                    List {
-                        if !groups.isEmpty {
-                            Section {
-                                ForEach(groups) { group in
-                                    let latest = group.latest
-                                    LibraryAppRow(
-                                        item: latest,
-                                        versionCount: group.versions.count,
-                                        icon: vm.libraryIcon(for: latest),
-                                        installedVersionText: vm.libraryInstalledVersionSummary(for: latest),
-                                        catalogBadge: vm.libraryCatalogBadges[group.bundleIdentifier],
-                                        installAction: vm.libraryInstallActions[latest.id] ?? .install,
-                                        isChecking: vm.libraryCheckingIds.contains(latest.id),
-                                        isInstalling: vm.libraryInstallingId == latest.id,
-                                        isInstalled: vm.libraryInstalledIds.contains(latest.id),
-                                        canInstall: vm.canInstallLibraryItem(latest),
-                                        onTapRow: {
-                                            selectedLibraryApp = SelectedLibraryApp(bundleIdentifier: group.bundleIdentifier)
-                                        },
-                                        onInstall: {
-                                            Task { await vm.installLibraryApp(latest) }
-                                        }
-                                    )
-                                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                                        Button {
-                                            pendingGroupDelete = PendingGroupDelete(
-                                                bundleIdentifier: group.bundleIdentifier,
-                                                appName: group.latest.appName,
-                                                versionCount: group.versions.count
-                                            )
-                                            isGroupDeleteAlertPresented = true
-                                        } label: {
-                                            Label("Delete", systemImage: "trash")
-                                        }
-                                        .tint(.red)
-                                    }
-                                }
-                            } header: {
-                                HStack {
-                                    if isSearching {
-                                        Text("\(groups.count) of \(allGroups.count) Apps")
+                    LibraryTableViewRepresentable(
+                        groups: groups,
+                        totalGroupCount: allGroups.count,
+                        isSearching: isSearching,
+                        pairingAllowsInstall: vm.pairingKind.allowsInstall,
+                        showLog: vm.showLog,
+                        installLog: vm.libraryInstallLog,
+                        isInstallingAny: vm.libraryInstallingId != nil,
+                        sortCategory: librarySortCategory,
+                        sortAscending: librarySortAscending,
+                        isEditing: $isAppsEditMode,
+                        selectedBundleIds: $selectedAppBundleIds,
+                        vm: vm,
+                        onSelectSortCategory: { category in
+                            selectSortCategory(category)
+                        },
+                        onTapRow: { group in
+                            selectedLibraryApp = SelectedLibraryApp(bundleIdentifier: group.bundleIdentifier)
+                        },
+                        onInstall: { item in
+                            Task { await vm.installLibraryApp(item) }
+                        },
+                        onRequestDeleteGroup: { group in
+                            pendingGroupDelete = PendingGroupDelete(
+                                bundleIdentifier: group.bundleIdentifier,
+                                appName: group.latest.appName,
+                                versionCount: group.versions.count
+                            )
+                            isGroupDeleteAlertPresented = true
+                        },
+                        onClearLog: {
+                            vm.libraryInstallLog = ""
+                        }
+                    )
+                    .ignoresSafeArea(.container, edges: .bottom)
+                    .overlay(alignment: .bottomTrailing) {
+                        if isAppsEditMode {
+                            let hasSelection = !selectedAppBundleIds.isEmpty
+                            Button(role: .destructive) {
+                                isBulkDeleteAlertPresented = true
+                            } label: {
+                                Group {
+                                    if isPadLayout {
+                                        Text("Delete")
+                                            .font(.headline)
+                                            .padding(.horizontal, 20)
+                                            .padding(.vertical, 12)
                                     } else {
-                                        Text("\(groups.count) \(groups.count == 1 ? "App" : "Apps")")
+                                        Image(systemName: "trash")
+                                            .font(.headline)
+                                            .frame(width: 48, height: 48)
                                     }
-
-                                    Spacer()
-
-                                    Menu {
-                                        ForEach(LibrarySortCategory.allCases) { category in
-                                            let isActive = librarySortCategory == category
-                                            let directionLabel: String = {
-                                                switch category {
-                                                case .date:
-                                                    return isActive && librarySortAscending ? "Oldest First" : "Newest First"
-                                                case .size:
-                                                    return isActive && librarySortAscending ? "Smallest First" : "Largest First"
-                                                case .name:
-                                                    return isActive && !librarySortAscending ? "Z–A" : "A–Z"
-                                                }
-                                            }()
-
-                                            Button {
-                                                selectSortCategory(category)
-                                            } label: {
-                                                HStack {
-                                                    Text("\(category.title) (\(directionLabel))")
-                                                    if isActive {
-                                                        Image(systemName: librarySortAscending ? "chevron.up" : "chevron.down")
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    } label: {
-                                        Image(systemName: "line.3.horizontal.decrease.circle")
-                                            .font(.title3)
-                                            .imageScale(.large)
-                                            .foregroundStyle(.primary)
-                                            .frame(width: 44, height: 44, alignment: .trailing)
-                                            .contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(.plain)
-                                    .padding(.trailing, -10)
-                                    .accessibilityLabel("Sort apps")
                                 }
-                                .textCase(nil)
-                            } footer: {
-                                if !vm.pairingKind.allowsInstall {
-                                    Text("Import a Remote Pairing file in Settings to install apps from your library.")
+                                .foregroundStyle(hasSelection ? Color.primary : Color.secondary.opacity(0.5))
+                            }
+                            .buttonStyle(.plain)
+                            .background {
+                                if #available(iOS 26, *) {
+                                    Capsule()
+                                        .fill(.clear)
+                                        .glassEffect(.regular.interactive(), in: Capsule())
+                                } else {
+                                    Capsule()
+                                        .fill(.ultraThinMaterial)
                                 }
                             }
+                            .clipShape(Capsule())
+                            .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
+                            .disabled(!hasSelection)
+                            .padding(.trailing, 20)
+                            .padding(.bottom, 16)
+                            .accessibilityLabel("Delete selected apps")
                         }
-
-                        if vm.showLog && !vm.libraryInstallLog.isEmpty {
-                            Section {
-                                VStack(alignment: .leading, spacing: 6) {
-                                    HStack {
-                                        Text("Install Log")
-                                            .font(.caption2.weight(.semibold))
-                                            .foregroundStyle(.secondary)
-                                        Spacer()
-                                        if vm.libraryInstallingId == nil {
-                                            Button("Clear") {
-                                                vm.libraryInstallLog = ""
-                                            }
-                                            .font(.caption2)
-                                        }
-                                    }
-                                    Text(vm.libraryInstallLog)
-                                        .font(.system(.caption2, design: .monospaced))
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .textSelection(.enabled)
-                                }
-                                .padding(.vertical, 2)
+                    }
+                    .alert(
+                        "Delete \(selectedAppBundleIds.count) \(selectedAppBundleIds.count == 1 ? "App" : "Apps")?",
+                        isPresented: $isBulkDeleteAlertPresented,
+                        presenting: selectedAppBundleIds
+                    ) { targets in
+                        Button("Cancel", role: .cancel) {}
+                        Button("Delete", role: .destructive) {
+                            if let current = selectedLibraryApp, targets.contains(current.bundleIdentifier) {
+                                selectedLibraryApp = nil
                             }
+                            vm.removeLibraryGroups(bundleIdentifiers: targets)
+                            exitAppsEditMode()
                         }
+                    } message: { targets in
+                        Text(
+                            targets.count == 1
+                                ? "Remove this app and all of its imported versions from your local library?"
+                                : "Remove these \(targets.count) apps and all of their imported versions from your local library?"
+                        )
                     }
                 }
             }
@@ -2759,7 +3198,7 @@ struct ContentView: View {
                     Text("\(vm.progress)%")
                         .font(.caption.monospacedDigit())
                 }
-                
+
                 // Log
                 if vm.showLog {
                     ScrollView {
@@ -2995,6 +3434,7 @@ final class InstallViewModel: ObservableObject {
         installedStatus = nil
         libraryInstalledStatuses.removeAll()
         libraryInstallActions.removeAll()
+        libraryCheckingIds.removeAll()
         appendLog("Pairing cleared → No Pairing File Loaded")
     }
 
@@ -3215,8 +3655,8 @@ final class InstallViewModel: ObservableObject {
                 }
             }
 
-            guard !Task.isCancelled else { return }
             libraryCheckingIds.subtract(ids)
+            guard !Task.isCancelled else { return }
             libraryInstalledStatuses.merge(nextStatuses) { _, new in new }
             libraryInstallActions.merge(nextActions) { _, new in new }
         }
@@ -3296,11 +3736,11 @@ final class InstallViewModel: ObservableObject {
         libraryCheckingIds.insert(itemId)
 
         Task {
+            defer { libraryCheckingIds.remove(itemId) }
             let status = await Task.detached(priority: .userInitiated) {
                 RustBridge.checkInstalledApp(pairingPath: pairingPath, bundleId: bundleId)
             }.value
 
-            libraryCheckingIds.remove(itemId)
             guard importedApps.contains(where: { $0.id == itemId }) else { return }
 
             if let status {
@@ -3452,7 +3892,13 @@ final class InstallViewModel: ObservableObject {
     }
 
     func removeLibraryGroup(bundleIdentifier: String) {
-        let itemsToRemove = importedApps.filter { $0.bundleIdentifier == bundleIdentifier }
+        removeLibraryGroups(bundleIdentifiers: [bundleIdentifier])
+    }
+
+    func removeLibraryGroups(bundleIdentifiers: Set<String>) {
+        guard !bundleIdentifiers.isEmpty else { return }
+
+        let itemsToRemove = importedApps.filter { bundleIdentifiers.contains($0.bundleIdentifier) }
         guard !itemsToRemove.isEmpty else { return }
 
         let fm = FileManager.default
@@ -3474,8 +3920,10 @@ final class InstallViewModel: ObservableObject {
         }
 
         importedApps.removeAll { idsToRemove.contains($0.id) }
-        libraryCatalogBadges.removeValue(forKey: bundleIdentifier)
-        libraryCatalogCheckedIds.remove(bundleIdentifier)
+        for bundleId in bundleIdentifiers {
+            libraryCatalogBadges.removeValue(forKey: bundleId)
+            libraryCatalogCheckedIds.remove(bundleId)
+        }
         saveLibraryIndex()
     }
 
