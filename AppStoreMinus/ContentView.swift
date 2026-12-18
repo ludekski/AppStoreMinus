@@ -1825,6 +1825,28 @@ private struct DocumentPickerRepresentable: UIViewControllerRepresentable {
 
 // MARK: - Native UITableView Bridge (Two-Finger Pan-to-Select)
 
+private struct TabBarHiddenController: UIViewControllerRepresentable {
+    let isHidden: Bool
+
+    func makeUIViewController(context: Context) -> UIViewController {
+        UIViewController()
+    }
+
+    func updateUIViewController(_ uiViewController: UIViewController, context: Context) {
+        DispatchQueue.main.async {
+            guard let tabBarController = uiViewController.tabBarController else { return }
+            let tabBar = tabBarController.tabBar
+            if tabBar.isHidden != isHidden {
+                UIView.animate(withDuration: 0.22) {
+                    tabBar.isHidden = isHidden
+                    tabBar.alpha = isHidden ? 0 : 1
+                }
+                tabBarController.view.setNeedsLayout()
+            }
+        }
+    }
+}
+
 private struct LibraryTableViewRepresentable: UIViewControllerRepresentable {
     let groups: [LibraryAppGroup]
     let totalGroupCount: Int
@@ -2230,6 +2252,12 @@ private final class LibraryTableViewController: UITableViewController {
             tableView.setEditing(isEditing, animated: true)
         }
 
+        let bottomInset: CGFloat = isEditing ? 72 : 0
+        if tableView.contentInset.bottom != bottomInset {
+            tableView.contentInset.bottom = bottomInset
+            tableView.verticalScrollIndicatorInsets.bottom = bottomInset
+        }
+
         var snapshot = NSDiffableDataSourceSnapshot<LibraryTableSection, LibraryTableItem>()
         if !groups.isEmpty {
             snapshot.appendSections([LibraryTableSection.apps])
@@ -2574,6 +2602,7 @@ struct ContentView: View {
                         placement: .automatic,
                         prompt: "Search apps or bundle ID"
                     )
+                    .toolbar(isAppsEditMode ? .hidden : .visible, for: .tabBar)
                     .toolbar {
                         ToolbarItem(placement: .topBarLeading) {
                             appsImportButton
@@ -2585,6 +2614,7 @@ struct ContentView: View {
                             }
                         }
                     }
+                    .background(TabBarHiddenController(isHidden: isAppsEditMode).allowsHitTesting(false))
             }
         } else {
             NavigationView {
@@ -2606,6 +2636,7 @@ struct ContentView: View {
                             }
                         }
                     }
+                    .background(TabBarHiddenController(isHidden: isAppsEditMode).allowsHitTesting(false))
             }
             .navigationViewStyle(.stack)
         }
@@ -2897,23 +2928,24 @@ struct ContentView: View {
                                     }
                                 }
                                 .foregroundStyle(hasSelection ? Color.primary : Color.secondary.opacity(0.5))
-                            }
-                            .buttonStyle(.plain)
-                            .background {
-                                if #available(iOS 26, *) {
-                                    Capsule()
-                                        .fill(.clear)
-                                        .glassEffect(.regular.interactive(), in: Capsule())
-                                } else {
-                                    Capsule()
-                                        .fill(.ultraThinMaterial)
+                                .background {
+                                    if #available(iOS 26, *) {
+                                        Capsule()
+                                            .fill(.clear)
+                                            .glassEffect(.regular.interactive(), in: Capsule())
+                                    } else {
+                                        Capsule()
+                                            .fill(.ultraThinMaterial)
+                                    }
                                 }
+                                .clipShape(Capsule())
                             }
-                            .clipShape(Capsule())
+                            .contentShape(Capsule())
+                            .buttonStyle(.plain)
                             .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
                             .disabled(!hasSelection)
                             .padding(.trailing, 20)
-                            .padding(.bottom, 16)
+                            .padding(.bottom, 12)
                             .accessibilityLabel("Delete selected apps")
                         }
                     }
