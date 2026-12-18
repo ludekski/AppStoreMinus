@@ -2381,7 +2381,7 @@ struct ContentView: View {
                         .background(Color(.systemGroupedBackground))
                 }
 
-                if !groups.isEmpty || !vm.libraryInstallLog.isEmpty {
+                if !groups.isEmpty || (vm.showLog && !vm.libraryInstallLog.isEmpty) {
                     List {
                         if !groups.isEmpty {
                             Section {
@@ -2474,7 +2474,7 @@ struct ContentView: View {
                             }
                         }
 
-                        if !vm.libraryInstallLog.isEmpty {
+                        if vm.showLog && !vm.libraryInstallLog.isEmpty {
                             Section {
                                 VStack(alignment: .leading, spacing: 6) {
                                     HStack {
@@ -2595,6 +2595,9 @@ struct ContentView: View {
                 Text("VPN Tunnel")
             } footer: {
                 Text("LocalDevVPN or SideStore VPN must be active to communicate with the device")
+            }
+            Section("Diagnostics") {
+                Toggle("Show Log", isOn: $vm.showLog)
             }
         }
     }
@@ -2758,17 +2761,19 @@ struct ContentView: View {
                 }
                 
                 // Log
-                ScrollView {
-                    Text(vm.log)
-                        .font(.system(.caption, design: .monospaced))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .textSelection(.enabled)
+                if vm.showLog {
+                    ScrollView {
+                        Text(vm.log)
+                            .font(.system(.caption, design: .monospaced))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .textSelection(.enabled)
+                    }
+                    .frame(maxHeight: 220)
+                    .padding(8)
+                    .background(.regularMaterial)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .padding(.horizontal)
                 }
-                .frame(maxHeight: 220)
-                .padding(8)
-                .background(.regularMaterial)
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-                .padding(.horizontal)
             }
             .padding(.vertical)
         }
@@ -2806,6 +2811,11 @@ final class InstallViewModel: ObservableObject {
     @Published var libraryInstallProgress: Int32 = 0
     @Published var libraryInstallLog = ""
     @Published var libraryCatalogBadges: [String: CatalogBadge] = [:]
+    @Published var showLog: Bool = UserDefaults.standard.object(forKey: "appstoreminus.showLog") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(showLog, forKey: "appstoreminus.showLog")
+        }
+    }
     private var libraryCatalogCheckedIds: Set<String> = []
 
     private var pairingURL: URL?
