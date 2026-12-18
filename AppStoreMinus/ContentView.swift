@@ -1805,6 +1805,7 @@ struct ContentView: View {
     @State private var selectedLibraryApp: SelectedLibraryApp?
     @State private var pendingGroupDelete: PendingGroupDelete?
     @State private var isGroupDeleteAlertPresented = false
+    @State private var appsSearchText = ""
     @State private var isPairingExpanded = false
     @State private var isVpnExpanded = false
     @State private var pairingCollapseTask: Task<Void, Never>?
@@ -2062,6 +2063,11 @@ struct ContentView: View {
             NavigationStack {
                 appsContent
                     .navigationTitle("Apps")
+                    .searchable(
+                        text: $appsSearchText,
+                        placement: .navigationBarDrawer(displayMode: .automatic),
+                        prompt: "Search apps or bundle ID"
+                    )
                     .toolbar {
                         ToolbarItem(placement: .topBarLeading) {
                             appsImportButton
@@ -2078,6 +2084,11 @@ struct ContentView: View {
             NavigationView {
                 appsContent
                     .navigationTitle("Apps")
+                    .searchable(
+                        text: $appsSearchText,
+                        placement: .navigationBarDrawer(displayMode: .automatic),
+                        prompt: "Search apps or bundle ID"
+                    )
                     .toolbar {
                         ToolbarItem(placement: .navigationBarLeading) {
                             appsImportButton
@@ -2195,10 +2206,22 @@ struct ContentView: View {
         }
     }
 
+    private var filteredLibraryGroups: [LibraryAppGroup] {
+        let query = appsSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return vm.groupedLibraryApps }
+        return vm.groupedLibraryApps.filter { group in
+            group.latest.appName.localizedCaseInsensitiveContains(query) ||
+            group.bundleIdentifier.localizedCaseInsensitiveContains(query)
+        }
+    }
+
     @ViewBuilder
     private var appsContent: some View {
-        let groups = vm.groupedLibraryApps
-        if groups.isEmpty && !vm.isImportingToLibrary {
+        let allGroups = vm.groupedLibraryApps
+        let groups = filteredLibraryGroups
+        let isSearching = !appsSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        if allGroups.isEmpty && !vm.isImportingToLibrary {
             VStack(spacing: 16) {
                 Image(systemName: "square.stack.3d.up")
                     .font(.system(size: 44))
@@ -2230,6 +2253,29 @@ struct ContentView: View {
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 24)
                 }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color(.systemGroupedBackground))
+        } else if groups.isEmpty && isSearching {
+            VStack(spacing: 12) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 40))
+                    .foregroundStyle(.secondary)
+
+                Text("No Matching Apps")
+                    .font(.title3.weight(.semibold))
+
+                Text("No apps match \"\(appsSearchText)\".")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 32)
+
+                Button("Clear Search") {
+                    appsSearchText = ""
+                }
+                .buttonStyle(.bordered)
+                .padding(.top, 4)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color(.systemGroupedBackground))
@@ -2281,7 +2327,11 @@ struct ContentView: View {
                                     }
                                 }
                             } header: {
-                                Text("\(groups.count) \(groups.count == 1 ? "App" : "Apps")")
+                                if isSearching {
+                                    Text("\(groups.count) of \(allGroups.count) Apps")
+                                } else {
+                                    Text("\(groups.count) \(groups.count == 1 ? "App" : "Apps")")
+                                }
                             } footer: {
                                 if !vm.pairingKind.allowsInstall {
                                     Text("Import a Remote Pairing file in Settings to install apps from your library.")
