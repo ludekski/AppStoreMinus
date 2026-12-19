@@ -1111,6 +1111,7 @@ private struct IPADetailSheet: View {
     var canInstallVersion: ((LibraryAppItem) -> Bool)? = nil
     var onInstallVersion: ((LibraryAppItem) -> Void)? = nil
     var onDeleteVersion: ((LibraryAppItem) -> Void)? = nil
+    var onExportVersion: ((LibraryAppItem) -> Void)? = nil
 
     var body: some View {
         ScrollView {
@@ -1408,6 +1409,14 @@ private struct IPADetailSheet: View {
                         .padding(.vertical, 12)
                         .contentShape(Rectangle())
                         .contextMenu {
+                            if let onExportVersion {
+                                Button {
+                                    onExportVersion(versionItem)
+                                } label: {
+                                    Label("Export IPA", systemImage: "square.and.arrow.up")
+                                }
+                            }
+
                             if onDeleteVersion != nil {
                                 Button(role: .destructive) {
                                     pendingDeleteVersion = versionItem
@@ -1912,6 +1921,26 @@ private enum LibraryExporter {
             return ExportShareItem(url: zippedURL, cleanupDirectory: stagingRoot)
         } catch {
             cleanupOnError()
+            throw error
+        }
+    }
+
+    static func prepareSingleVersionExport(
+        item: LibraryAppItem,
+        libraryDir: URL
+    ) throws -> ExportShareItem {
+        let fm = FileManager.default
+        let stagingRoot = fm.temporaryDirectory
+            .appendingPathComponent("AppStoreMinusExport_\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: stagingRoot, withIntermediateDirectories: true)
+
+        do {
+            let src = libraryDir.appendingPathComponent(item.storedFileName)
+            let dest = stagingRoot.appendingPathComponent(ipaFileName(for: item))
+            try fm.copyItem(at: src, to: dest)
+            return ExportShareItem(url: dest, cleanupDirectory: stagingRoot)
+        } catch {
+            try? fm.removeItem(at: stagingRoot)
             throw error
         }
     }
@@ -2520,6 +2549,9 @@ struct ContentView: View {
                         if vm.libraryGroup(for: selection.bundleIdentifier) == nil {
                             selectedLibraryApp = nil
                         }
+                    },
+                    onExportVersion: { item in
+                        startExportVersion(item)
                     }
                 )
 
@@ -2588,6 +2620,47 @@ struct ContentView: View {
                 }.value
                 isPreparingExport = false
                 exportItem = item
+            } catch {
+                isPreparingExport = false
+                vm.libraryImportError = "Export failed: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func startExportApp(bundleIdentifier: String) {
+        guard !isPreparingExport else { return }
+        isPreparingExport = true
+
+        Task {
+            do {
+                let item = try await Task.detached(priority: .userInitiated) {
+                    try await MainActor.run {
+                        try vm.makeExportItem(forBundleIdentifiers: [bundleIdentifier])
+                    }
+                }.value
+                isPreparingExport = false
+                exportItem = item
+            } catch {
+                isPreparingExport = false
+                vm.libraryImportError = "Export failed: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func startExportVersion(_ item: LibraryAppItem) {
+        guard !isPreparingExport else { return }
+        isPreparingExport = true
+
+        Task {
+            do {
+                let shareItem = try await Task.detached(priority: .userInitiated) {
+                    try await MainActor.run {
+                        try vm.makeExportItem(forVersion: item)
+                    }
+                }.value
+                isPreparingExport = false
+                selectedLibraryApp = nil
+                exportItem = shareItem
             } catch {
                 isPreparingExport = false
                 vm.libraryImportError = "Export failed: \(error.localizedDescription)"
@@ -3121,6 +3194,27 @@ struct ContentView: View {
                                                 isGroupDeleteAlertPresented = true
                                             } label: {
                                                 Label("Delete", systemImage: "trash")
+                                            }
+                                        }
+                                        .contextMenu {
+                                            Button {
+                                                startExportApp(bundleIdentifier: group.bundleIdentifier)
+                                            } label: {
+                                                Label("Export IPAs", systemImage: "square.and.arrow.up")
+                                            }
+                                            .disabled(isPreparingExport)
+
+                                            Divider()
+
+                                            Button(role: .destructive) {
+                                                pendingGroupDelete = PendingGroupDelete(
+                                                    bundleIdentifier: group.bundleIdentifier,
+                                                    appName: group.latest.appName,
+                                                    versionCount: group.versions.count
+                                                )
+                                                isGroupDeleteAlertPresented = true
+                                            } label: {
+                                                Label("Delete from Library", systemImage: "trash")
                                             }
                                         }
                                     }
@@ -3999,6 +4093,11 @@ final class InstallViewModel: ObservableObject {
         }
         let libraryDir = try Self.libraryDir()
         return try LibraryExporter.prepareExport(groups: selectedGroups, libraryDir: libraryDir)
+    }
+
+    fileprivate func makeExportItem(forVersion item: LibraryAppItem) throws -> ExportShareItem {
+        let libraryDir = try Self.libraryDir()
+        return try LibraryExporter.prepareSingleVersionExport(item: item, libraryDir: libraryDir)
     }
 
     fileprivate func cleanupExportItem(_ item: ExportShareItem) {
