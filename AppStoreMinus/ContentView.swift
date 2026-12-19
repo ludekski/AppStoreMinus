@@ -3,6 +3,7 @@ import UniformTypeIdentifiers
 import UIKit
 import Network
 import zlib
+import CryptoKit
 internal import Combine
 
 // MARK: - IPA Metadata & Parser
@@ -12,7 +13,7 @@ enum FairPlayStatus: Sendable {
     case decrypted
     case unknown
 
-    var displayLabel: String {
+    nonisolated var displayLabel: String {
         switch self {
         case .encrypted: return "FairPlay Encrypted"
         case .decrypted: return "Decrypted / Unencrypted"
@@ -20,7 +21,7 @@ enum FairPlayStatus: Sendable {
         }
     }
 
-    init(displayLabel: String) {
+    nonisolated init(displayLabel: String) {
         switch displayLabel {
         case "FairPlay Encrypted": self = .encrypted
         case "Decrypted / Unencrypted": self = .decrypted
@@ -90,6 +91,7 @@ struct LibraryAppItem: Identifiable, Codable, Equatable, Sendable {
     let storedFileName: String
     let iconFileName: String?
     let importedAt: Date
+    var sha256: String? = nil
 
     var formattedFileSize: String {
         ByteCountFormatter.string(fromByteCount: fileSizeBytes, countStyle: .file)
@@ -1820,6 +1822,30 @@ private struct DocumentPickerRepresentable: UIViewControllerRepresentable {
 
 // MARK: - Library Export
 
+private enum IPAHasher {
+    nonisolated static func sha256Hex(forFileAt url: URL, chunkSize: Int = 1_048_576) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+
+        var hasher = SHA256()
+        while true {
+            let chunk = try handle.read(upToCount: chunkSize) ?? Data()
+            if chunk.isEmpty { break }
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+struct PendingDuplicateImport: Identifiable {
+    let id = UUID()
+    let existingItem: LibraryAppItem
+    let metadata: IPAMetadata
+    let sha256: String
+    let stagedIPAURL: URL
+    let stageForInstall: Bool
+}
+
 private struct ExportShareItem: Identifiable {
     let id = UUID()
     let url: URL
@@ -2595,6 +2621,23 @@ struct ContentView: View {
                     ? "Remove all \(pending.versionCount) imported versions from your local library?"
                     : "Remove this imported app from your local library?"
             )
+        }
+        .alert(
+            "Duplicate IPA",
+            isPresented: Binding(
+                get: { vm.pendingDuplicateImport != nil },
+                set: { if !$0 { vm.cancelDuplicateImport() } }
+            ),
+            presenting: vm.pendingDuplicateImport
+        ) { _ in
+            Button("Cancel", role: .cancel) {
+                vm.cancelDuplicateImport()
+            }
+            Button("Overwrite", role: .destructive) {
+                vm.confirmOverwriteDuplicateImport()
+            }
+        } message: { pending in
+            Text("\(pending.existingItem.appName) v\(pending.existingItem.formattedVersion) is already in your library with the exact same file contents. Do you want to overwrite it?")
         }
         .sheet(item: $exportItem, onDismiss: {
             if let current = exportItem {
@@ -3917,9 +3960,6 @@ final class InstallViewModel: ObservableObject {
     }
 
     func handleLibraryIpaImport(_ result: Result<[URL], Error>) {
-        libraryImportMessage = nil
-        libraryImportError = nil
-
         switch result {
         case .success(let urls):
             guard let src = urls.first else { return }
@@ -3928,82 +3968,7 @@ final class InstallViewModel: ObservableObject {
                 appendLog("Library rejected non-IPA file: \(src.lastPathComponent)")
                 return
             }
-
-            isImportingToLibrary = true
-            let itemId = UUID()
-            let storedFileName = "\(itemId.uuidString).ipa"
-            let sourceURL = src
-
-            Task {
-                do {
-                    let (destURL, parsed) = try await Task.detached(priority: .userInitiated) { () -> (URL, IPAMetadata) in
-                        let scoped = sourceURL.startAccessingSecurityScopedResource()
-                        defer {
-                            if scoped {
-                                sourceURL.stopAccessingSecurityScopedResource()
-                            }
-                        }
-
-                        guard Self.isReadableFile(at: sourceURL) else {
-                            throw IPAParserError.unreadableFile
-                        }
-
-                        let libraryDir = try Self.libraryDir()
-                        let dest = libraryDir.appendingPathComponent(storedFileName)
-                        let fm = FileManager.default
-                        if fm.fileExists(atPath: dest.path) {
-                            try fm.removeItem(at: dest)
-                        }
-                        try fm.copyItem(at: sourceURL, to: dest)
-
-                        do {
-                            let metadata = try IPAParser.parse(ipaURL: dest, alreadyScoped: true)
-                            return (dest, metadata)
-                        } catch {
-                            try? fm.removeItem(at: dest)
-                            throw error
-                        }
-                    }.value
-
-                    var iconFileName: String?
-                    if let icon = parsed.icon, let pngData = icon.pngData() {
-                        let iconsDir = try Self.libraryIconsDir()
-                        let name = "\(itemId.uuidString).png"
-                        let iconURL = iconsDir.appendingPathComponent(name)
-                        try? pngData.write(to: iconURL, options: .atomic)
-                        iconFileName = name
-                        libraryIconsCache[itemId] = icon
-                    }
-
-                    let newItem = LibraryAppItem(
-                        id: itemId,
-                        appName: parsed.appName,
-                        bundleIdentifier: parsed.bundleIdentifier,
-                        version: parsed.version,
-                        buildNumber: parsed.buildNumber,
-                        minimumOSVersion: parsed.minimumOSVersion,
-                        compatibility: parsed.compatibility,
-                        fileSizeBytes: parsed.fileSizeBytes,
-                        fairPlayLabel: parsed.fairPlayStatus.displayLabel,
-                        storedFileName: destURL.lastPathComponent,
-                        iconFileName: iconFileName,
-                        importedAt: Date()
-                    )
-
-                    importedApps.insert(newItem, at: 0)
-                    saveLibraryIndex()
-                    isImportingToLibrary = false
-                    libraryImportMessage = "Imported \(newItem.appName) \(newItem.formattedVersion)"
-                    appendLog("Library imported: \(newItem.appName) (\(newItem.bundleIdentifier)) v\(newItem.formattedVersion)")
-                    refreshLibraryInstalledStatus(for: newItem)
-                    refreshLibraryCatalogBadge(for: newItem.bundleIdentifier, fairPlayLabel: newItem.fairPlayLabel)
-                } catch {
-                    isImportingToLibrary = false
-                    libraryImportError = error.localizedDescription
-                    appendLog("Library import failed: \(error.localizedDescription)")
-                }
-            }
-
+            beginLibraryImport(from: src, stageForInstall: false)
         case .failure(let err):
             if err is CancellationError { return }
             let nsErr = err as NSError
@@ -4013,9 +3978,6 @@ final class InstallViewModel: ObservableObject {
     }
 
     func handleImportAndSelectIpa(_ result: Result<[URL], Error>) {
-        libraryImportMessage = nil
-        libraryImportError = nil
-
         switch result {
         case .success(let urls):
             guard let src = urls.first else { return }
@@ -4024,100 +3986,211 @@ final class InstallViewModel: ObservableObject {
                 appendLog("Import & select rejected non-IPA file: \(src.lastPathComponent)")
                 return
             }
-
-            isImportingToLibrary = true
-            let itemId = UUID()
-            let storedFileName = "\(itemId.uuidString).ipa"
-            let sourceURL = src
-
-            Task {
-                do {
-                    let (destURL, parsed) = try await Task.detached(priority: .userInitiated) { () -> (URL, IPAMetadata) in
-                        let scoped = sourceURL.startAccessingSecurityScopedResource()
-                        defer {
-                            if scoped {
-                                sourceURL.stopAccessingSecurityScopedResource()
-                            }
-                        }
-
-                        guard Self.isReadableFile(at: sourceURL) else {
-                            throw IPAParserError.unreadableFile
-                        }
-
-                        let libraryDir = try Self.libraryDir()
-                        let dest = libraryDir.appendingPathComponent(storedFileName)
-                        let fm = FileManager.default
-                        if fm.fileExists(atPath: dest.path) {
-                            try fm.removeItem(at: dest)
-                        }
-                        try fm.copyItem(at: sourceURL, to: dest)
-
-                        do {
-                            let metadata = try IPAParser.parse(ipaURL: dest, alreadyScoped: true)
-                            return (dest, metadata)
-                        } catch {
-                            try? fm.removeItem(at: dest)
-                            throw error
-                        }
-                    }.value
-
-                    var iconFileName: String?
-                    if let icon = parsed.icon, let pngData = icon.pngData() {
-                        let iconsDir = try Self.libraryIconsDir()
-                        let name = "\(itemId.uuidString).png"
-                        let iconURL = iconsDir.appendingPathComponent(name)
-                        try? pngData.write(to: iconURL, options: .atomic)
-                        iconFileName = name
-                        libraryIconsCache[itemId] = icon
-                    }
-
-                    let newItem = LibraryAppItem(
-                        id: itemId,
-                        appName: parsed.appName,
-                        bundleIdentifier: parsed.bundleIdentifier,
-                        version: parsed.version,
-                        buildNumber: parsed.buildNumber,
-                        minimumOSVersion: parsed.minimumOSVersion,
-                        compatibility: parsed.compatibility,
-                        fileSizeBytes: parsed.fileSizeBytes,
-                        fairPlayLabel: parsed.fairPlayStatus.displayLabel,
-                        storedFileName: destURL.lastPathComponent,
-                        iconFileName: iconFileName,
-                        importedAt: Date()
-                    )
-
-                    importedApps.insert(newItem, at: 0)
-                    saveLibraryIndex()
-                    isImportingToLibrary = false
-                    libraryImportMessage = "Imported \(newItem.appName) \(newItem.formattedVersion)"
-                    appendLog("Library imported: \(newItem.appName) (\(newItem.bundleIdentifier)) v\(newItem.formattedVersion)")
-                    refreshLibraryInstalledStatus(for: newItem)
-                    refreshLibraryCatalogBadge(for: newItem.bundleIdentifier, fairPlayLabel: newItem.fairPlayLabel)
-
-                    // Stage the imported library IPA into the Install tab selection
-                    clearSelectedIpa()
-                    ipaURL = destURL
-                    ipaMetadata = parsed
-                    installedStatus = nil
-                    catalogBadge = nil
-                    installAction = .install
-                    isParsingIpa = false
-                    appendLog("Staged imported IPA for install: \(destURL.lastPathComponent)")
-                    refreshVpnStatus(reason: "ipa_import")
-                    checkInstalledStatusIfPossible(for: parsed)
-                    checkAppStoreListingIfPossible(for: parsed)
-                } catch {
-                    isImportingToLibrary = false
-                    libraryImportError = error.localizedDescription
-                    appendLog("Import & select failed: \(error.localizedDescription)")
-                }
-            }
-
+            beginLibraryImport(from: src, stageForInstall: true)
         case .failure(let err):
             if err is CancellationError { return }
             let nsErr = err as NSError
             libraryImportError = nsErr.localizedDescription
             appendLog("Import & select failed: \(nsErr.localizedDescription)")
+        }
+    }
+
+    @Published var pendingDuplicateImport: PendingDuplicateImport?
+
+    private func beginLibraryImport(from sourceURL: URL, stageForInstall: Bool) {
+        libraryImportMessage = nil
+        libraryImportError = nil
+        isImportingToLibrary = true
+
+        Task {
+            do {
+                let staged = try await Task.detached(priority: .userInitiated) { () -> PendingDuplicateImport in
+                    let scoped = sourceURL.startAccessingSecurityScopedResource()
+                    defer {
+                        if scoped {
+                            sourceURL.stopAccessingSecurityScopedResource()
+                        }
+                    }
+
+                    guard Self.isReadableFile(at: sourceURL) else {
+                        throw IPAParserError.unreadableFile
+                    }
+
+                    let digest = try IPAHasher.sha256Hex(forFileAt: sourceURL)
+                    let tempDir = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("AppStoreMinusImport_\(UUID().uuidString)", isDirectory: true)
+                    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+                    let stagedURL = tempDir.appendingPathComponent("\(UUID().uuidString).ipa")
+                    try FileManager.default.copyItem(at: sourceURL, to: stagedURL)
+
+                    let metadata: IPAMetadata
+                    do {
+                        metadata = try IPAParser.parse(ipaURL: stagedURL, alreadyScoped: true)
+                    } catch {
+                        try? FileManager.default.removeItem(at: tempDir)
+                        throw error
+                    }
+
+                    let existing = await MainActor.run {
+                        self.findDuplicateLibraryItem(sha256: digest)
+                    }
+
+                    return PendingDuplicateImport(
+                        existingItem: existing ?? LibraryAppItem(
+                            id: UUID(),
+                            appName: metadata.appName,
+                            bundleIdentifier: metadata.bundleIdentifier,
+                            version: metadata.version,
+                            buildNumber: metadata.buildNumber,
+                            minimumOSVersion: metadata.minimumOSVersion,
+                            compatibility: metadata.compatibility,
+                            fileSizeBytes: metadata.fileSizeBytes,
+                            fairPlayLabel: metadata.fairPlayStatus.displayLabel,
+                            storedFileName: "",
+                            iconFileName: nil,
+                            importedAt: .distantPast,
+                            sha256: digest
+                        ),
+                        metadata: metadata,
+                        sha256: digest,
+                        stagedIPAURL: stagedURL,
+                        stageForInstall: stageForInstall
+                    )
+                }.value
+
+                let hasRealDuplicate = importedApps.contains(where: { $0.sha256 == staged.sha256 })
+                if hasRealDuplicate {
+                    isImportingToLibrary = false
+                    pendingDuplicateImport = staged
+                    appendLog("Duplicate IPA detected (sha256=\(staged.sha256.prefix(12))…) for \(staged.metadata.appName)")
+                    return
+                }
+
+                try commitStagedImport(staged, replacing: nil)
+            } catch {
+                isImportingToLibrary = false
+                libraryImportError = error.localizedDescription
+                appendLog("Library import failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    func confirmOverwriteDuplicateImport() {
+        guard let pending = pendingDuplicateImport else { return }
+        pendingDuplicateImport = nil
+        isImportingToLibrary = true
+
+        Task {
+            do {
+                try commitStagedImport(pending, replacing: pending.existingItem)
+            } catch {
+                cleanupStagedImport(pending)
+                isImportingToLibrary = false
+                libraryImportError = error.localizedDescription
+                appendLog("Overwrite failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    func cancelDuplicateImport() {
+        guard let pending = pendingDuplicateImport else { return }
+        pendingDuplicateImport = nil
+        cleanupStagedImport(pending)
+        appendLog("Cancelled duplicate import for \(pending.metadata.appName)")
+    }
+
+    private func cleanupStagedImport(_ pending: PendingDuplicateImport) {
+        let dir = pending.stagedIPAURL.deletingLastPathComponent()
+        try? FileManager.default.removeItem(at: dir)
+    }
+
+    private func findDuplicateLibraryItem(sha256: String) -> LibraryAppItem? {
+        if let match = importedApps.first(where: { $0.sha256 == sha256 }) {
+            return match
+        }
+
+        // Lazy backfill for legacy entries imported before sha256 existed
+        guard let libraryDir = try? Self.libraryDir() else { return nil }
+        for index in importedApps.indices where importedApps[index].sha256 == nil {
+            let fileURL = libraryDir.appendingPathComponent(importedApps[index].storedFileName)
+            if let computed = try? IPAHasher.sha256Hex(forFileAt: fileURL) {
+                importedApps[index].sha256 = computed
+                if computed == sha256 {
+                    saveLibraryIndex()
+                    return importedApps[index]
+                }
+            }
+        }
+        return nil
+    }
+
+    private func commitStagedImport(_ pending: PendingDuplicateImport, replacing existing: LibraryAppItem?) throws {
+        defer { cleanupStagedImport(pending) }
+
+        let itemId = UUID()
+        let storedFileName = "\(itemId.uuidString).ipa"
+        let libraryDir = try Self.libraryDir()
+        let destURL = libraryDir.appendingPathComponent(storedFileName)
+
+        let fm = FileManager.default
+        if fm.fileExists(atPath: destURL.path) {
+            try fm.removeItem(at: destURL)
+        }
+        try fm.copyItem(at: pending.stagedIPAURL, to: destURL)
+
+        var iconFileName: String?
+        if let icon = pending.metadata.icon, let pngData = icon.pngData() {
+            let iconsDir = try Self.libraryIconsDir()
+            let name = "\(itemId.uuidString).png"
+            let iconURL = iconsDir.appendingPathComponent(name)
+            try? pngData.write(to: iconURL, options: .atomic)
+            iconFileName = name
+            libraryIconsCache[itemId] = icon
+        }
+
+        if let existing {
+            removeLibraryApp(existing)
+        }
+
+        let newItem = LibraryAppItem(
+            id: itemId,
+            appName: pending.metadata.appName,
+            bundleIdentifier: pending.metadata.bundleIdentifier,
+            version: pending.metadata.version,
+            buildNumber: pending.metadata.buildNumber,
+            minimumOSVersion: pending.metadata.minimumOSVersion,
+            compatibility: pending.metadata.compatibility,
+            fileSizeBytes: pending.metadata.fileSizeBytes,
+            fairPlayLabel: pending.metadata.fairPlayStatus.displayLabel,
+            storedFileName: destURL.lastPathComponent,
+            iconFileName: iconFileName,
+            importedAt: Date(),
+            sha256: pending.sha256
+        )
+
+        importedApps.insert(newItem, at: 0)
+        saveLibraryIndex()
+        isImportingToLibrary = false
+        libraryImportMessage = existing == nil
+            ? "Imported \(newItem.appName) \(newItem.formattedVersion)"
+            : "Overwrote \(newItem.appName) \(newItem.formattedVersion)"
+        appendLog("Library \(existing == nil ? "imported" : "overwrote"): \(newItem.appName) (\(newItem.bundleIdentifier)) v\(newItem.formattedVersion)")
+        refreshLibraryInstalledStatus(for: newItem)
+        refreshLibraryCatalogBadge(for: newItem.bundleIdentifier, fairPlayLabel: newItem.fairPlayLabel)
+
+        if pending.stageForInstall {
+            clearSelectedIpa()
+            ipaURL = destURL
+            ipaMetadata = pending.metadata
+            installedStatus = nil
+            catalogBadge = nil
+            installAction = .install
+            isParsingIpa = false
+            appendLog("Staged imported IPA for install: \(destURL.lastPathComponent)")
+            refreshVpnStatus(reason: "ipa_import")
+            checkInstalledStatusIfPossible(for: pending.metadata)
+            checkAppStoreListingIfPossible(for: pending.metadata)
         }
     }
 
