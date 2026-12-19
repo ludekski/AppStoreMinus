@@ -1751,6 +1751,7 @@ private enum ActiveImporter: String, Identifiable {
     case pairing
     case ipa
     case libraryIpa
+    case importAndSelectIpa
 
     var id: Self { self }
 
@@ -1768,7 +1769,7 @@ private enum ActiveImporter: String, Identifiable {
             Self.appendUnique(.propertyList, to: &types)
             Self.appendUnique(.xmlPropertyList, to: &types)
             return types
-        case .ipa, .libraryIpa:
+        case .ipa, .libraryIpa, .importAndSelectIpa:
             var types: [UTType] = []
             Self.appendUnique(UTType(filenameExtension: "ipa"), to: &types)
             Self.appendUnique(UTType("com.apple.itunes.ipa"), to: &types)
@@ -2482,6 +2483,8 @@ struct ContentView: View {
                             vm.handleIpaImport(result)
                         case .libraryIpa:
                             vm.handleLibraryIpaImport(result)
+                        case .importAndSelectIpa:
+                            vm.handleImportAndSelectIpa(result)
                         }
                     }
                 }
@@ -2736,6 +2739,9 @@ struct ContentView: View {
                 mainContent
                     .navigationTitle("Install")
                     .toolbar {
+                        ToolbarItem(placement: .topBarLeading) {
+                            installAddMenu
+                        }
                         ToolbarItemGroup(placement: .topBarTrailing) {
                             HStack(spacing: 6) {
                                 pairingStatusButton
@@ -2749,6 +2755,9 @@ struct ContentView: View {
                 mainContent
                     .navigationTitle("Install")
                     .toolbar {
+                        ToolbarItem(placement: .navigationBarLeading) {
+                            installAddMenu
+                        }
                         ToolbarItemGroup(placement: .navigationBarTrailing) {
                             HStack(spacing: 6) {
                                 pairingStatusButton
@@ -2759,6 +2768,30 @@ struct ContentView: View {
             }
             .navigationViewStyle(.stack)
         }
+    }
+
+    private var installAddMenu: some View {
+        Menu {
+            Button {
+                vm.logEvent("Tap Install (+) -> Select IPA File")
+                activeImporter = .ipa
+            } label: {
+                Label("Select IPA File", systemImage: "doc.badge.plus")
+            }
+
+            Button {
+                vm.logEvent("Tap Install (+) -> Import IPA File")
+                activeImporter = .importAndSelectIpa
+            } label: {
+                Label("Import IPA File", systemImage: "square.and.arrow.down.on.square")
+            }
+        } label: {
+            Image(systemName: "plus")
+                .font(.subheadline.weight(.semibold))
+                .frame(width: 28, height: 28)
+        }
+        .disabled(vm.isImportingToLibrary || vm.libraryInstallingId != nil)
+        .accessibilityLabel("Select or import IPA file")
     }
 
     @ViewBuilder
@@ -3976,6 +4009,115 @@ final class InstallViewModel: ObservableObject {
             let nsErr = err as NSError
             libraryImportError = nsErr.localizedDescription
             appendLog("Library import failed: \(nsErr.localizedDescription)")
+        }
+    }
+
+    func handleImportAndSelectIpa(_ result: Result<[URL], Error>) {
+        libraryImportMessage = nil
+        libraryImportError = nil
+
+        switch result {
+        case .success(let urls):
+            guard let src = urls.first else { return }
+            guard src.pathExtension.lowercased() == "ipa" else {
+                libraryImportError = "Please select a valid .ipa file."
+                appendLog("Import & select rejected non-IPA file: \(src.lastPathComponent)")
+                return
+            }
+
+            isImportingToLibrary = true
+            let itemId = UUID()
+            let storedFileName = "\(itemId.uuidString).ipa"
+            let sourceURL = src
+
+            Task {
+                do {
+                    let (destURL, parsed) = try await Task.detached(priority: .userInitiated) { () -> (URL, IPAMetadata) in
+                        let scoped = sourceURL.startAccessingSecurityScopedResource()
+                        defer {
+                            if scoped {
+                                sourceURL.stopAccessingSecurityScopedResource()
+                            }
+                        }
+
+                        guard Self.isReadableFile(at: sourceURL) else {
+                            throw IPAParserError.unreadableFile
+                        }
+
+                        let libraryDir = try Self.libraryDir()
+                        let dest = libraryDir.appendingPathComponent(storedFileName)
+                        let fm = FileManager.default
+                        if fm.fileExists(atPath: dest.path) {
+                            try fm.removeItem(at: dest)
+                        }
+                        try fm.copyItem(at: sourceURL, to: dest)
+
+                        do {
+                            let metadata = try IPAParser.parse(ipaURL: dest, alreadyScoped: true)
+                            return (dest, metadata)
+                        } catch {
+                            try? fm.removeItem(at: dest)
+                            throw error
+                        }
+                    }.value
+
+                    var iconFileName: String?
+                    if let icon = parsed.icon, let pngData = icon.pngData() {
+                        let iconsDir = try Self.libraryIconsDir()
+                        let name = "\(itemId.uuidString).png"
+                        let iconURL = iconsDir.appendingPathComponent(name)
+                        try? pngData.write(to: iconURL, options: .atomic)
+                        iconFileName = name
+                        libraryIconsCache[itemId] = icon
+                    }
+
+                    let newItem = LibraryAppItem(
+                        id: itemId,
+                        appName: parsed.appName,
+                        bundleIdentifier: parsed.bundleIdentifier,
+                        version: parsed.version,
+                        buildNumber: parsed.buildNumber,
+                        minimumOSVersion: parsed.minimumOSVersion,
+                        compatibility: parsed.compatibility,
+                        fileSizeBytes: parsed.fileSizeBytes,
+                        fairPlayLabel: parsed.fairPlayStatus.displayLabel,
+                        storedFileName: destURL.lastPathComponent,
+                        iconFileName: iconFileName,
+                        importedAt: Date()
+                    )
+
+                    importedApps.insert(newItem, at: 0)
+                    saveLibraryIndex()
+                    isImportingToLibrary = false
+                    libraryImportMessage = "Imported \(newItem.appName) \(newItem.formattedVersion)"
+                    appendLog("Library imported: \(newItem.appName) (\(newItem.bundleIdentifier)) v\(newItem.formattedVersion)")
+                    refreshLibraryInstalledStatus(for: newItem)
+                    refreshLibraryCatalogBadge(for: newItem.bundleIdentifier, fairPlayLabel: newItem.fairPlayLabel)
+
+                    // Stage the imported library IPA into the Install tab selection
+                    clearSelectedIpa()
+                    ipaURL = destURL
+                    ipaMetadata = parsed
+                    installedStatus = nil
+                    catalogBadge = nil
+                    installAction = .install
+                    isParsingIpa = false
+                    appendLog("Staged imported IPA for install: \(destURL.lastPathComponent)")
+                    refreshVpnStatus(reason: "ipa_import")
+                    checkInstalledStatusIfPossible(for: parsed)
+                    checkAppStoreListingIfPossible(for: parsed)
+                } catch {
+                    isImportingToLibrary = false
+                    libraryImportError = error.localizedDescription
+                    appendLog("Import & select failed: \(error.localizedDescription)")
+                }
+            }
+
+        case .failure(let err):
+            if err is CancellationError { return }
+            let nsErr = err as NSError
+            libraryImportError = nsErr.localizedDescription
+            appendLog("Import & select failed: \(nsErr.localizedDescription)")
         }
     }
 
