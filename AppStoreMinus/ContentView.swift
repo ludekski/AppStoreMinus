@@ -1846,6 +1846,54 @@ struct PendingDuplicateImport: Identifiable {
     let stageForInstall: Bool
 }
 
+private enum ScrollToTopHelper {
+    static func scrollTabToTop(tag: AppTab, token: Int) {
+        guard token > 0 else { return }
+        DispatchQueue.main.async {
+            guard let windowScene = UIApplication.shared.connectedScenes
+                .compactMap({ $0 as? UIWindowScene })
+                .first(where: { $0.activationState == .foregroundActive }),
+                  let root = windowScene.keyWindow?.rootViewController,
+                  let tabBarController = findTabBarController(from: root),
+                  let selectedVC = tabBarController.selectedViewController
+            else { return }
+
+            let index: Int
+            switch tag {
+            case .install: index = 0
+            case .apps: index = 1
+            case .settings: index = 2
+            }
+            guard tabBarController.selectedIndex == index else { return }
+
+            if let scrollView = findFirstScrollView(in: selectedVC.view) {
+                let topOffset = CGPoint(x: 0, y: -scrollView.adjustedContentInset.top)
+                scrollView.setContentOffset(topOffset, animated: true)
+            }
+        }
+    }
+
+    private static func findTabBarController(from vc: UIViewController) -> UITabBarController? {
+        if let tab = vc as? UITabBarController { return tab }
+        if let nav = vc as? UINavigationController, let top = nav.topViewController {
+            return findTabBarController(from: top)
+        }
+        for child in vc.children {
+            if let found = findTabBarController(from: child) { return found }
+        }
+        return vc.presentedViewController.flatMap { findTabBarController(from: $0) }
+    }
+
+    private static func findFirstScrollView(in view: UIView?) -> UIScrollView? {
+        guard let view else { return nil }
+        if let scroll = view as? UIScrollView { return scroll }
+        for sub in view.subviews {
+            if let found = findFirstScrollView(in: sub) { return found }
+        }
+        return nil
+    }
+}
+
 private struct ExportShareItem: Identifiable {
     let id = UUID()
     let url: URL
@@ -2436,6 +2484,9 @@ struct ContentView: View {
     @State private var exportItem: ExportShareItem?
     @State private var isPreparingExport = false
     @State private var appsSearchText = ""
+    @State private var installScrollToTopToken = 0
+    @State private var appsScrollToTopToken = 0
+    @State private var settingsScrollToTopToken = 0
     @AppStorage("librarySortCategory") private var librarySortCategory: LibrarySortCategory = .date
     @AppStorage("librarySortAscending") private var librarySortAscending = false
     @State private var isPairingExpanded = false
@@ -2452,8 +2503,28 @@ struct ContentView: View {
         selectedAppBundleIds.removeAll()
     }
 
+    private var tabSelectionBinding: Binding<AppTab> {
+        Binding(
+            get: { selectedTab },
+            set: { newValue in
+                if newValue == selectedTab {
+                    switch newValue {
+                    case .install:
+                        installScrollToTopToken += 1
+                    case .apps:
+                        appsScrollToTopToken += 1
+                    case .settings:
+                        settingsScrollToTopToken += 1
+                    }
+                } else {
+                    selectedTab = newValue
+                }
+            }
+        )
+    }
+
     var body: some View {
-        TabView(selection: $selectedTab) {
+        TabView(selection: tabSelectionBinding) {
             installTab
                 .tabItem {
                     Label("Install", systemImage: "square.and.arrow.down.fill")
@@ -2490,6 +2561,16 @@ struct ContentView: View {
                 collapseIndicator(isExpanded: $isPairingExpanded, taskStorage: &pairingCollapseTask)
                 collapseIndicator(isExpanded: $isVpnExpanded, taskStorage: &vpnCollapseTask)
             }
+        }
+        .onChange(of: installScrollToTopToken) { token in
+            ScrollToTopHelper.scrollTabToTop(tag: .install, token: token)
+        }
+        .onChange(of: appsScrollToTopToken) { token in
+            guard !isAppsEditMode else { return }
+            ScrollToTopHelper.scrollTabToTop(tag: .apps, token: token)
+        }
+        .onChange(of: settingsScrollToTopToken) { token in
+            ScrollToTopHelper.scrollTabToTop(tag: .settings, token: token)
         }
         .sheet(item: $activeImporter) { importer in
             DocumentPickerRepresentable(
