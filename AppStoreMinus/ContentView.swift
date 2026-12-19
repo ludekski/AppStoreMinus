@@ -3131,6 +3131,13 @@ struct ContentView: View {
         let allGroups = vm.groupedLibraryApps
         let groups = sortedLibraryGroups(filteredLibraryGroups)
         let isSearching = !appsSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let totalLibraryBytes = allGroups
+            .flatMap(\.versions)
+            .reduce(Int64(0)) { $0 + $1.fileSizeBytes }
+        let formattedTotalLibrarySize = ByteCountFormatter.string(
+            fromByteCount: totalLibraryBytes,
+            countStyle: .file
+        )
 
         if allGroups.isEmpty && !vm.isImportingToLibrary {
             VStack(spacing: 16) {
@@ -3382,6 +3389,12 @@ struct ContentView: View {
                                         } else {
                                             Text("\(groups.count) \(groups.count == 1 ? "App" : "Apps")")
                                         }
+
+                                        Text("•")
+                                            .foregroundStyle(.tertiary)
+
+                                        Text(formattedTotalLibrarySize)
+                                            .foregroundStyle(.secondary)
 
                                         Spacer()
 
