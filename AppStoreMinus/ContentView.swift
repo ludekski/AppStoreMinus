@@ -1899,11 +1899,37 @@ private struct LibraryEditTableViewRepresentable: UIViewControllerRepresentable 
         func makeHeaderView(for section: Int) -> UIView? {
             guard section == 0 else { return nil }
             let selectedCount = self.parent.selectedBundleIds.count
+            let allBundleIds = Set(self.parent.groups.map(\.bundleIdentifier))
+            let allSelected = !allBundleIds.isEmpty && allBundleIds.isSubset(of: self.parent.selectedBundleIds)
 
-            let headerContent = HStack {
+            let headerContent = HStack(spacing: 8) {
                 Text("\(selectedCount) Selected")
 
                 Spacer()
+
+                Button {
+                    if allSelected {
+                        self.parent.selectedBundleIds.removeAll()
+                    } else {
+                        self.parent.selectedBundleIds = allBundleIds
+                    }
+                } label: {
+                    Text(allSelected ? "Deselect All" : "Select All")
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(Color.accentColor.opacity(0.35), lineWidth: 1)
+                        )
+                        .clipShape(Capsule())
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(allBundleIds.isEmpty)
+                .accessibilityLabel(allSelected ? "Deselect all apps" : "Select all apps")
 
                 Button {
                     self.parent.selectedBundleIds.removeAll()
@@ -1925,9 +1951,11 @@ private struct LibraryEditTableViewRepresentable: UIViewControllerRepresentable 
             .textCase(nil)
 
             let header = UITableViewHeaderFooterView()
+            header.backgroundView = UIView()
+            header.backgroundView?.backgroundColor = .clear
             if #available(iOS 16, *) {
                 header.contentConfiguration = UIHostingConfiguration { headerContent }
-                    .margins(.vertical, 0)
+                    .margins(.vertical, 6)
             } else {
                 let host = UIHostingController(rootView: headerContent)
                 host.view.backgroundColor = .clear
@@ -1936,8 +1964,8 @@ private struct LibraryEditTableViewRepresentable: UIViewControllerRepresentable 
                 NSLayoutConstraint.activate([
                     host.view.leadingAnchor.constraint(equalTo: header.contentView.leadingAnchor, constant: 16),
                     host.view.trailingAnchor.constraint(equalTo: header.contentView.trailingAnchor, constant: -16),
-                    host.view.topAnchor.constraint(equalTo: header.contentView.topAnchor),
-                    host.view.bottomAnchor.constraint(equalTo: header.contentView.bottomAnchor)
+                    host.view.topAnchor.constraint(equalTo: header.contentView.topAnchor, constant: 6),
+                    host.view.bottomAnchor.constraint(equalTo: header.contentView.bottomAnchor, constant: -6)
                 ])
             }
             return header
@@ -1997,6 +2025,9 @@ private final class LibraryEditTableViewController: UITableViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        view.backgroundColor = .systemGroupedBackground
+        tableView.backgroundColor = .systemGroupedBackground
+        tableView.backgroundView = nil
         tableView.allowsMultipleSelectionDuringEditing = true
         tableView.setEditing(true, animated: false)
         tableView.contentInset.bottom = 72
@@ -2010,6 +2041,27 @@ private final class LibraryEditTableViewController: UITableViewController {
             self?.configure(cell: cell, at: indexPath, for: item)
             return cell
         }
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        updateNavigationBarAppearance(isEditMode: true)
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        updateNavigationBarAppearance(isEditMode: false)
+    }
+
+    private func updateNavigationBarAppearance(isEditMode: Bool) {
+        guard let navBar = navigationController?.navigationBar else { return }
+        let scrollEdge = UINavigationBarAppearance()
+        if isEditMode {
+            scrollEdge.configureWithTransparentBackground()
+        } else {
+            scrollEdge.configureWithDefaultBackground()
+        }
+        navBar.scrollEdgeAppearance = scrollEdge
     }
 
     private func configure(cell: UITableViewCell, at indexPath: IndexPath, for item: LibraryTableItem) {
@@ -2151,6 +2203,18 @@ private final class LibraryEditTableViewController: UITableViewController {
            let updated = coordinator?.makeHeaderView(for: 0) as? UITableViewHeaderFooterView {
             if #available(iOS 16, *) {
                 header.contentConfiguration = updated.contentConfiguration
+            } else {
+                header.contentView.subviews.forEach { $0.removeFromSuperview() }
+                for subview in updated.contentView.subviews {
+                    subview.translatesAutoresizingMaskIntoConstraints = false
+                    header.contentView.addSubview(subview)
+                    NSLayoutConstraint.activate([
+                        subview.leadingAnchor.constraint(equalTo: header.contentView.leadingAnchor, constant: 16),
+                        subview.trailingAnchor.constraint(equalTo: header.contentView.trailingAnchor, constant: -16),
+                        subview.topAnchor.constraint(equalTo: header.contentView.topAnchor),
+                        subview.bottomAnchor.constraint(equalTo: header.contentView.bottomAnchor)
+                    ])
+                }
             }
         }
     }
@@ -2751,6 +2815,7 @@ struct ContentView: View {
                                 vm.libraryInstallLog = ""
                             }
                         )
+                        .background(Color(.systemGroupedBackground))
                         .ignoresSafeArea(.container, edges: .bottom)
                         .overlay(alignment: .bottomTrailing) {
                             let hasSelection = !selectedAppBundleIds.isEmpty
