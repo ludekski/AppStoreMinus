@@ -1808,6 +1808,142 @@ private struct DocumentPickerRepresentable: UIViewControllerRepresentable {
     }
 }
 
+// MARK: - Library Export
+
+private struct ExportShareItem: Identifiable {
+    let id = UUID()
+    let url: URL
+    let cleanupDirectory: URL?
+}
+
+private struct ActivityViewRepresentable: UIViewControllerRepresentable {
+    let activityItems: [Any]
+    let onFinish: (() -> Void)?
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        let controller = UIActivityViewController(
+            activityItems: activityItems,
+            applicationActivities: nil
+        )
+        controller.completionWithItemsHandler = { _, _, _, _ in
+            onFinish?()
+        }
+        return controller
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
+private enum LibraryExporter {
+    static func sanitizeFileComponent(_ raw: String) -> String {
+        let invalid = CharacterSet(charactersIn: "/\\?%*|\"<>:")
+        let cleaned = raw.components(separatedBy: invalid).joined(separator: "_")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? "App" : cleaned
+    }
+
+    static func ipaFileName(for item: LibraryAppItem) -> String {
+        let app = sanitizeFileComponent(item.appName)
+        let version = sanitizeFileComponent(item.version)
+        return "\(app)_\(version).ipa"
+    }
+
+    /// Prepares either a single `.ipa` file or a `.zip` archive in a temporary directory.
+    /// Caller should remove `cleanupDirectory` once the share sheet finishes.
+    static func prepareExport(
+        groups: [LibraryAppGroup],
+        libraryDir: URL
+    ) throws -> ExportShareItem {
+        let fm = FileManager.default
+        let stagingRoot = fm.temporaryDirectory
+            .appendingPathComponent("AppStoreMinusExport_\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: stagingRoot, withIntermediateDirectories: true)
+
+        func cleanupOnError() {
+            try? fm.removeItem(at: stagingRoot)
+        }
+
+        do {
+            // Case 1: Single app, single version -> <AppName>_<version>.ipa
+            if groups.count == 1, groups[0].versions.count == 1 {
+                let item = groups[0].versions[0]
+                let src = libraryDir.appendingPathComponent(item.storedFileName)
+                let dest = stagingRoot.appendingPathComponent(ipaFileName(for: item))
+                try fm.copyItem(at: src, to: dest)
+                return ExportShareItem(url: dest, cleanupDirectory: stagingRoot)
+            }
+
+            let payloadDir = stagingRoot.appendingPathComponent("PayloadExport", isDirectory: true)
+            try fm.createDirectory(at: payloadDir, withIntermediateDirectories: true)
+
+            let zipOutputURL: URL
+            if groups.count == 1 {
+                // Case 2: Single app, multiple versions -> <AppName>.zip
+                let group = groups[0]
+                let appFolderName = sanitizeFileComponent(group.latest.appName)
+                let appFolder = payloadDir.appendingPathComponent(appFolderName, isDirectory: true)
+                try fm.createDirectory(at: appFolder, withIntermediateDirectories: true)
+
+                for item in group.versions {
+                    let src = libraryDir.appendingPathComponent(item.storedFileName)
+                    let dest = appFolder.appendingPathComponent(ipaFileName(for: item))
+                    try fm.copyItem(at: src, to: dest)
+                }
+
+                zipOutputURL = stagingRoot.appendingPathComponent("\(appFolderName).zip")
+            } else {
+                // Case 3: Multiple apps -> IPA_Export.zip with each app in its own folder
+                for group in groups {
+                    let appFolderName = sanitizeFileComponent(group.latest.appName)
+                    let appFolder = payloadDir.appendingPathComponent(appFolderName, isDirectory: true)
+                    try fm.createDirectory(at: appFolder, withIntermediateDirectories: true)
+
+                    for item in group.versions {
+                        let src = libraryDir.appendingPathComponent(item.storedFileName)
+                        let dest = appFolder.appendingPathComponent(ipaFileName(for: item))
+                        try fm.copyItem(at: src, to: dest)
+                    }
+                }
+
+                zipOutputURL = stagingRoot.appendingPathComponent("IPA_Export.zip")
+            }
+
+            let zippedURL = try zipDirectory(at: payloadDir, destinationZipURL: zipOutputURL)
+            return ExportShareItem(url: zippedURL, cleanupDirectory: stagingRoot)
+        } catch {
+            cleanupOnError()
+            throw error
+        }
+    }
+
+    private static func zipDirectory(at sourceDir: URL, destinationZipURL: URL) throws -> URL {
+        let fm = FileManager.default
+        var coordinatorError: NSError?
+        var producedURL: URL?
+        var copyError: Error?
+
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        coordinator.coordinate(readingItemAt: sourceDir, options: .forUploading, error: &coordinatorError) { tempZipURL in
+            do {
+                if fm.fileExists(atPath: destinationZipURL.path) {
+                    try fm.removeItem(at: destinationZipURL)
+                }
+                try fm.copyItem(at: tempZipURL, to: destinationZipURL)
+                producedURL = destinationZipURL
+            } catch {
+                copyError = error
+            }
+        }
+
+        if let coordinatorError { throw coordinatorError }
+        if let copyError { throw copyError }
+        guard let producedURL else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        return producedURL
+    }
+}
+
 // MARK: - Edit-Mode Tab Bar & Native UITableView Bridge (Two-Finger Pan-to-Select)
 
 private struct TabBarHiddenController: UIViewControllerRepresentable {
@@ -2241,6 +2377,8 @@ struct ContentView: View {
     @State private var isAppsEditMode = false
     @State private var selectedAppBundleIds: Set<String> = []
     @State private var isBulkDeleteAlertPresented = false
+    @State private var exportItem: ExportShareItem?
+    @State private var isPreparingExport = false
     @State private var appsSearchText = ""
     @AppStorage("librarySortCategory") private var librarySortCategory: LibrarySortCategory = .date
     @AppStorage("librarySortAscending") private var librarySortAscending = false
@@ -2422,6 +2560,38 @@ struct ContentView: View {
                     ? "Remove all \(pending.versionCount) imported versions from your local library?"
                     : "Remove this imported app from your local library?"
             )
+        }
+        .sheet(item: $exportItem, onDismiss: {
+            if let current = exportItem {
+                vm.cleanupExportItem(current)
+            }
+        }) { item in
+            ActivityViewRepresentable(activityItems: [item.url]) {
+                vm.cleanupExportItem(item)
+                exportItem = nil
+                exitAppsEditMode()
+            }
+        }
+    }
+
+    private func startExportSelectedApps() {
+        let targets = selectedAppBundleIds
+        guard !targets.isEmpty, !isPreparingExport else { return }
+        isPreparingExport = true
+
+        Task {
+            do {
+                let item = try await Task.detached(priority: .userInitiated) {
+                    try await MainActor.run {
+                        try vm.makeExportItem(forBundleIdentifiers: targets)
+                    }
+                }.value
+                isPreparingExport = false
+                exportItem = item
+            } catch {
+                isPreparingExport = false
+                vm.libraryImportError = "Export failed: \(error.localizedDescription)"
+            }
         }
     }
 
@@ -2854,6 +3024,48 @@ struct ContentView: View {
                             .padding(.trailing, 20)
                             .padding(.bottom, 12)
                             .accessibilityLabel("Delete selected apps")
+                        }
+                        .overlay(alignment: .bottomLeading) {
+                            let hasSelection = !selectedAppBundleIds.isEmpty
+                            Button {
+                                startExportSelectedApps()
+                            } label: {
+                                Group {
+                                    if isPreparingExport {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                            .frame(width: 48, height: 48)
+                                    } else if isPadLayout {
+                                        Text("Export")
+                                            .font(.headline)
+                                            .padding(.horizontal, 20)
+                                            .padding(.vertical, 12)
+                                    } else {
+                                        Image(systemName: "square.and.arrow.up")
+                                            .font(.headline)
+                                            .frame(width: 48, height: 48)
+                                    }
+                                }
+                                .foregroundStyle(hasSelection ? Color.primary : Color.secondary.opacity(0.5))
+                                .background {
+                                    if #available(iOS 26, *) {
+                                        Capsule()
+                                            .fill(.clear)
+                                            .glassEffect(.regular.interactive(), in: Capsule())
+                                    } else {
+                                        Capsule()
+                                            .fill(.ultraThinMaterial)
+                                    }
+                                }
+                                .clipShape(Capsule())
+                            }
+                            .contentShape(Capsule())
+                            .buttonStyle(.plain)
+                            .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
+                            .disabled(!hasSelection || isPreparingExport)
+                            .padding(.leading, 20)
+                            .padding(.bottom, 12)
+                            .accessibilityLabel("Export selected apps")
                         }
                         .alert(
                             "Delete \(selectedAppBundleIds.count) \(selectedAppBundleIds.count == 1 ? "App" : "Apps")?",
@@ -3777,6 +3989,21 @@ final class InstallViewModel: ObservableObject {
             } else {
                 libraryCatalogBadges.removeValue(forKey: bundleIdentifier)
             }
+        }
+    }
+
+    fileprivate func makeExportItem(forBundleIdentifiers bundleIds: Set<String>) throws -> ExportShareItem {
+        let selectedGroups = groupedLibraryApps.filter { bundleIds.contains($0.bundleIdentifier) }
+        guard !selectedGroups.isEmpty else {
+            throw CocoaError(.fileNoSuchFile)
+        }
+        let libraryDir = try Self.libraryDir()
+        return try LibraryExporter.prepareExport(groups: selectedGroups, libraryDir: libraryDir)
+    }
+
+    fileprivate func cleanupExportItem(_ item: ExportShareItem) {
+        if let dir = item.cleanupDirectory {
+            try? FileManager.default.removeItem(at: dir)
         }
     }
 
