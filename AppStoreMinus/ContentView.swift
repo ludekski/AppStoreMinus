@@ -2366,10 +2366,16 @@ private final class LibraryEditTableViewController: UITableViewController {
                         .font(.caption2)
                     }
                 }
-                Text(logText)
-                    .font(.system(.caption2, design: .monospaced))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .textSelection(.enabled)
+                if currentIsInstallingAny {
+                    Text(logText)
+                        .font(.system(.caption2, design: .monospaced))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    Text(logText)
+                        .font(.system(.caption2, design: .monospaced))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                }
             }
             .padding(.vertical, 2)
 
@@ -2412,6 +2418,11 @@ private final class LibraryEditTableViewController: UITableViewController {
         isInstallingAny: Bool,
         selectedBundleIds: Set<String>
     ) {
+        let groupsChanged = currentGroups != groups
+        let hadLogRow = currentShowLog && !currentInstallLog.isEmpty
+        let hasLogRow = showLog && !installLog.isEmpty
+        let logContentChanged = currentInstallLog != installLog || currentIsInstallingAny != isInstallingAny
+
         currentGroups = groups
         currentShowLog = showLog
         currentInstallLog = installLog
@@ -2421,17 +2432,26 @@ private final class LibraryEditTableViewController: UITableViewController {
             tableView.setEditing(true, animated: false)
         }
 
-        var snapshot = NSDiffableDataSourceSnapshot<LibraryTableSection, LibraryTableItem>()
-        if !groups.isEmpty {
-            snapshot.appendSections([LibraryTableSection.apps])
-            snapshot.appendItems(groups.map { LibraryTableItem.app($0.bundleIdentifier) }, toSection: LibraryTableSection.apps)
-        }
-        if showLog && !installLog.isEmpty {
-            snapshot.appendSections([LibraryTableSection.log])
-            snapshot.appendItems([LibraryTableItem.log], toSection: LibraryTableSection.log)
-        }
-        dataSource.apply(snapshot, animatingDifferences: true) { [weak self] in
-            self?.reconfigureVisibleCells()
+        if groupsChanged || hadLogRow != hasLogRow {
+            var snapshot = NSDiffableDataSourceSnapshot<LibraryTableSection, LibraryTableItem>()
+            if !groups.isEmpty {
+                snapshot.appendSections([LibraryTableSection.apps])
+                snapshot.appendItems(groups.map { LibraryTableItem.app($0.bundleIdentifier) }, toSection: LibraryTableSection.apps)
+            }
+            if hasLogRow {
+                snapshot.appendSections([LibraryTableSection.log])
+                snapshot.appendItems([LibraryTableItem.log], toSection: LibraryTableSection.log)
+            }
+            dataSource.apply(snapshot, animatingDifferences: true) { [weak self] in
+                if groupsChanged {
+                    self?.reconfigureVisibleCells()
+                }
+            }
+        } else if logContentChanged,
+                  hasLogRow,
+                  let logIndexPath = dataSource.indexPath(for: .log),
+                  let logCell = tableView.cellForRow(at: logIndexPath) {
+            configure(cell: logCell, at: logIndexPath, for: .log)
         }
 
         for (row, group) in groups.enumerated() {
@@ -3238,7 +3258,7 @@ struct ContentView: View {
                             selectedBundleIds: $selectedAppBundleIds,
                             vm: vm,
                             onClearLog: {
-                                vm.libraryInstallLog = ""
+                                vm.clearLibraryInstallLog()
                             }
                         )
                         .background(Color(.systemGroupedBackground))
@@ -3485,15 +3505,21 @@ struct ContentView: View {
                                             Spacer()
                                             if vm.libraryInstallingId == nil {
                                                 Button("Clear") {
-                                                    vm.libraryInstallLog = ""
+                                                    vm.clearLibraryInstallLog()
                                                 }
                                                 .font(.caption2)
                                             }
                                         }
-                                        Text(vm.libraryInstallLog)
-                                            .font(.system(.caption2, design: .monospaced))
-                                            .frame(maxWidth: .infinity, alignment: .leading)
-                                            .textSelection(.enabled)
+                                        if vm.libraryInstallingId == nil {
+                                            Text(vm.libraryInstallLog)
+                                                .font(.system(.caption2, design: .monospaced))
+                                                .frame(maxWidth: .infinity, alignment: .leading)
+                                                .textSelection(.enabled)
+                                        } else {
+                                            Text(vm.libraryInstallLog)
+                                                .font(.system(.caption2, design: .monospaced))
+                                                .frame(maxWidth: .infinity, alignment: .leading)
+                                        }
                                     }
                                     .padding(.vertical, 2)
                                 }
@@ -3761,10 +3787,16 @@ struct ContentView: View {
 
                 if vm.showLog {
                     ScrollView {
-                        Text(vm.log)
-                            .font(.system(.caption, design: .monospaced))
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .textSelection(.enabled)
+                        if vm.isInstalling {
+                            Text(vm.log)
+                                .font(.system(.caption, design: .monospaced))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        } else {
+                            Text(vm.log)
+                                .font(.system(.caption, design: .monospaced))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .textSelection(.enabled)
+                        }
                     }
                     .frame(maxHeight: 220)
                     .padding(8)
@@ -3809,7 +3841,7 @@ final class InstallViewModel: ObservableObject {
     @Published var libraryInstallProgress: Int32 = 0
     @Published var libraryInstallLog = ""
     @Published var libraryCatalogBadges: [String: CatalogBadge] = [:]
-    @Published var showLog: Bool = UserDefaults.standard.object(forKey: "appstoreminus.showLog") as? Bool ?? true {
+    @Published var showLog: Bool = UserDefaults.standard.object(forKey: "appstoreminus.showLog") as? Bool ?? false {
         didSet {
             UserDefaults.standard.set(showLog, forKey: "appstoreminus.showLog")
         }
@@ -3822,6 +3854,11 @@ final class InstallViewModel: ObservableObject {
     private var vpnPollTask: Task<Void, Never>?
     private var vpnBackgroundLoopTask: Task<Void, Never>?
     private var libraryProgressResetTask: Task<Void, Never>?
+
+    nonisolated private let logBufferLock = NSLock()
+    nonisolated(unsafe) private var pendingMainLogLines: [String] = []
+    nonisolated(unsafe) private var pendingLibraryLogLines: [String] = []
+    private var logFlushTask: Task<Void, Never>?
 
     var isAppsSearchActive = false
     private var libraryIconsCache: [UUID: UIImage] = [:]
@@ -3911,6 +3948,7 @@ final class InstallViewModel: ObservableObject {
         vpnPollTask?.cancel()
         vpnBackgroundLoopTask?.cancel()
         libraryProgressResetTask?.cancel()
+        logFlushTask?.cancel()
     }
 
     func logEvent(_ line: String) {
@@ -4644,7 +4682,7 @@ final class InstallViewModel: ObservableObject {
         libraryInstallingId = item.id
         libraryInstalledIds.remove(item.id)
         libraryInstallProgress = 0
-        libraryInstallLog = ""
+        clearLibraryInstallLog()
 
         let startLine = "Starting \(action.buttonTitle.lowercased()) for \(item.appName) (\(item.bundleIdentifier)) v\(item.formattedVersion)…"
         appendLibraryInstallLog(startLine)
@@ -4660,11 +4698,14 @@ final class InstallViewModel: ObservableObject {
                     pairingPath: pairingPath,
                     ipaPath: ipaPath
                 ) { pct, msg in
-                    Task { @MainActor in
-                        viewModel.libraryInstallProgress = pct
-                        if let msg, !msg.isEmpty {
-                            viewModel.appendLibraryInstallLog(msg)
-                            viewModel.appendLog(msg)
+                    if let msg, !msg.isEmpty {
+                        viewModel.enqueueLibraryInstallLog(msg, mirrorToMainLog: true)
+                    }
+                    if pct >= 0 {
+                        Task { @MainActor in
+                            if viewModel.libraryInstallProgress != pct {
+                                viewModel.libraryInstallProgress = pct
+                            }
                         }
                     }
                 }
@@ -4680,12 +4721,14 @@ final class InstallViewModel: ObservableObject {
             libraryImportMessage = doneLine
             appendLibraryInstallLog(doneLine)
             appendLog("Success.")
+            flushLogBuffers()
             refreshLibraryInstalledStatuses()
         } else {
             let failLine = "Install failed for \(item.appName) with code \(code)."
             libraryImportError = failLine
             appendLibraryInstallLog(failLine)
             appendLog("Failed with code \(code).")
+            flushLogBuffers()
         }
         scheduleLibraryProgressReset()
     }
@@ -4702,7 +4745,7 @@ final class InstallViewModel: ObservableObject {
     }
 
     private func appendLibraryInstallLog(_ line: String) {
-        libraryInstallLog += line + "\n"
+        enqueueLibraryInstallLog(line, mirrorToMainLog: false)
     }
 
     func libraryIcon(for item: LibraryAppItem) -> UIImage? {
@@ -4923,10 +4966,14 @@ final class InstallViewModel: ObservableObject {
                     pairingPath: pairingPath,
                     ipaPath: ipaPath
                 ) { pct, msg in
-                    Task { @MainActor in
-                        viewModel.progress = pct
-                        if let msg, !msg.isEmpty {
-                            viewModel.appendLog(msg)
+                    if let msg, !msg.isEmpty {
+                        viewModel.enqueueLog(msg)
+                    }
+                    if pct >= 0 {
+                        Task { @MainActor in
+                            if viewModel.progress != pct {
+                                viewModel.progress = pct
+                            }
                         }
                     }
                 }
@@ -4938,10 +4985,13 @@ final class InstallViewModel: ObservableObject {
         if code == 0 {
             isInstalled = true
             appendLog("Success.")
+            flushLogBuffers()
         } else {
             appendLog("Failed with code \(code).")
+            flushLogBuffers()
             if code == -20 || !Self.isReadableFile(at: ipa) {
                 appendLog("Clearing stale IPA selection: \(ipa.lastPathComponent)")
+                flushLogBuffers()
                 clearSelectedIpa()
             }
         }
@@ -4977,8 +5027,66 @@ final class InstallViewModel: ObservableObject {
         return false
     }
 
+    nonisolated func enqueueLog(_ line: String) {
+        logBufferLock.lock()
+        pendingMainLogLines.append(line)
+        logBufferLock.unlock()
+
+        Task { @MainActor [weak self] in
+            self?.scheduleLogFlush()
+        }
+    }
+
+    nonisolated func enqueueLibraryInstallLog(_ line: String, mirrorToMainLog: Bool = true) {
+        logBufferLock.lock()
+        pendingLibraryLogLines.append(line)
+        if mirrorToMainLog {
+            pendingMainLogLines.append(line)
+        }
+        logBufferLock.unlock()
+
+        Task { @MainActor [weak self] in
+            self?.scheduleLogFlush()
+        }
+    }
+
+    private func scheduleLogFlush() {
+        guard logFlushTask == nil else { return }
+        logFlushTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            guard let self else { return }
+            self.flushLogBuffers()
+        }
+    }
+
+    func flushLogBuffers() {
+        logFlushTask?.cancel()
+        logFlushTask = nil
+
+        logBufferLock.lock()
+        let mainBatch = pendingMainLogLines
+        pendingMainLogLines.removeAll(keepingCapacity: true)
+        let libraryBatch = pendingLibraryLogLines
+        pendingLibraryLogLines.removeAll(keepingCapacity: true)
+        logBufferLock.unlock()
+
+        if !mainBatch.isEmpty {
+            log += mainBatch.joined(separator: "\n") + "\n"
+        }
+        if !libraryBatch.isEmpty {
+            libraryInstallLog += libraryBatch.joined(separator: "\n") + "\n"
+        }
+    }
+
+    func clearLibraryInstallLog() {
+        logBufferLock.lock()
+        pendingLibraryLogLines.removeAll(keepingCapacity: true)
+        logBufferLock.unlock()
+        libraryInstallLog = ""
+    }
+
     private func appendLog(_ line: String) {
-        log += line + "\n"
+        enqueueLog(line)
     }
 
     nonisolated private static func appSupportDir() throws -> URL {
