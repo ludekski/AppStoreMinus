@@ -12,6 +12,10 @@ extension InstalledAppStatus: nonisolated Decodable {}
 enum RustBridge {
     typealias ProgressCallback = @convention(c) (Int32, UnsafePointer<CChar>?) -> Void
 
+    /// Serial queue so concurrent installs can't clobber `CallbackBox.current`
+    /// or fight over the device tunnel.
+    nonisolated private static let installQueue = DispatchQueue(label: "appstoreminus.rustbridge.install")
+
     /// Install an IPA. The callback may be invoked from a background thread.
     nonisolated static func install(
         pairingPath: String,
@@ -22,14 +26,16 @@ enum RustBridge {
         let box = CallbackBox(onProgress)
         let cb: ProgressCallback = { pct, msgPtr in
             let msg = msgPtr.map { String(cString: $0) }
-            CallbackBox.current?.handler(pct, msg)
+            CallbackBox.withCurrent { $0?.deliver(pct, msg) }
         }
 
-        return pairingPath.withCString { pairingC in
-            ipaPath.withCString { ipaC in
-                CallbackBox.current = box
-                defer { CallbackBox.current = nil }
-                return install_encrypted_ipa(pairingC, ipaC, cb)
+        return installQueue.sync {
+            pairingPath.withCString { pairingC in
+                ipaPath.withCString { ipaC in
+                    CallbackBox.setCurrent(box)
+                    defer { CallbackBox.setCurrent(nil) }
+                    return install_encrypted_ipa(pairingC, ipaC, cb)
+                }
             }
         }
     }
@@ -59,11 +65,47 @@ enum RustBridge {
 
 /// Holds the Swift closure so the C callback can reach it.
 private final class CallbackBox: @unchecked Sendable {
-    nonisolated(unsafe) static var current: CallbackBox?
+    nonisolated private static let lock = NSLock()
+    nonisolated(unsafe) private static var current: CallbackBox?
+
+    nonisolated static func setCurrent(_ box: CallbackBox?) {
+        lock.lock()
+        current = box
+        lock.unlock()
+    }
+
+    nonisolated static func withCurrent(_ body: (CallbackBox?) -> Void) {
+        lock.lock()
+        let box = current
+        lock.unlock()
+        body(box)
+    }
+
     nonisolated let handler: @Sendable (Int32, String?) -> Void
+
+    /// Dedupes repeated (pct, msg) deliveries so AFC progress floods don't
+    /// each spawn a main-actor hop.
+    nonisolated private let stateLock = NSLock()
+    nonisolated(unsafe) private var lastPct: Int32 = -1
+    nonisolated(unsafe) private var lastMsg: String?
+    nonisolated(unsafe) private var hasDelivered = false
 
     nonisolated init(_ handler: @Sendable @escaping (Int32, String?) -> Void) {
         self.handler = handler
+    }
+
+    nonisolated func deliver(_ pct: Int32, _ msg: String?) {
+        stateLock.lock()
+        let isDuplicate = hasDelivered && pct == lastPct && msg == lastMsg
+        if !isDuplicate {
+            hasDelivered = true
+            lastPct = pct
+            lastMsg = msg
+        }
+        stateLock.unlock()
+        if !isDuplicate {
+            handler(pct, msg)
+        }
     }
 }
 
