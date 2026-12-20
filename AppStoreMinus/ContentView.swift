@@ -1753,6 +1753,7 @@ private enum ActiveImporter: String, Identifiable {
     case pairing
     case ipa
     case libraryIpa
+    case libraryIpaMultiple
     case importAndSelectIpa
 
     var id: Self { self }
@@ -1771,24 +1772,29 @@ private enum ActiveImporter: String, Identifiable {
             Self.appendUnique(.propertyList, to: &types)
             Self.appendUnique(.xmlPropertyList, to: &types)
             return types
-        case .ipa, .libraryIpa, .importAndSelectIpa:
+        case .ipa, .libraryIpa, .libraryIpaMultiple, .importAndSelectIpa:
             var types: [UTType] = []
             Self.appendUnique(UTType(filenameExtension: "ipa"), to: &types)
             Self.appendUnique(UTType("com.apple.itunes.ipa"), to: &types)
             return types.isEmpty ? [.archive] : types
         }
     }
+
+    var allowsMultipleSelection: Bool {
+        self == .libraryIpaMultiple
+    }
 }
 
 private struct DocumentPickerRepresentable: UIViewControllerRepresentable {
     let contentTypes: [UTType]
+    let allowsMultipleSelection: Bool
     let onLog: (String) -> Void
     let onComplete: (Result<[URL], Error>) -> Void
 
     func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
-        onLog("Creating UIDocumentPickerViewController (\(contentTypes.map(\.identifier).joined(separator: ", ")))")
+        onLog("Creating UIDocumentPickerViewController (\(contentTypes.map(\.identifier).joined(separator: ", "))) multi=\(allowsMultipleSelection)")
         let picker = UIDocumentPickerViewController(forOpeningContentTypes: contentTypes, asCopy: false)
-        picker.allowsMultipleSelection = false
+        picker.allowsMultipleSelection = allowsMultipleSelection
         picker.delegate = context.coordinator
         return picker
     }
@@ -2575,6 +2581,7 @@ struct ContentView: View {
         .sheet(item: $activeImporter) { importer in
             DocumentPickerRepresentable(
                 contentTypes: importer.contentTypes,
+                allowsMultipleSelection: importer.allowsMultipleSelection,
                 onLog: { msg in
                     Task { @MainActor in
                         vm.logEvent(msg)
@@ -2590,6 +2597,8 @@ struct ContentView: View {
                             vm.handleIpaImport(result)
                         case .libraryIpa:
                             vm.handleLibraryIpaImport(result)
+                        case .libraryIpaMultiple:
+                            vm.handleLibraryIpaBatchImport(result)
                         case .importAndSelectIpa:
                             vm.handleImportAndSelectIpa(result)
                         }
@@ -2970,17 +2979,27 @@ struct ContentView: View {
     }
 
     private var appsImportButton: some View {
-        Button {
-            vm.logEvent("Tap Apps (+) -> presenting library IPA picker")
-            activeImporter = .libraryIpa
+        Menu {
+            Button {
+                vm.logEvent("Tap Apps (+) -> Import IPA File")
+                activeImporter = .libraryIpa
+            } label: {
+                Label("Import IPA File", systemImage: "doc.badge.plus")
+            }
+
+            Button {
+                vm.logEvent("Tap Apps (+) -> Import multiple IPA files")
+                activeImporter = .libraryIpaMultiple
+            } label: {
+                Label("Import multiple IPA files", systemImage: "square.stack.3d.up")
+            }
         } label: {
             Image(systemName: "plus")
                 .font(.subheadline.weight(.semibold))
                 .frame(width: 28, height: 28)
         }
-        .buttonStyle(.plain)
         .disabled(vm.isImportingToLibrary || vm.libraryInstallingId != nil)
-        .accessibilityLabel("Import IPA to Apps library")
+        .accessibilityLabel("Import IPA files to Apps library")
     }
 
     private var hasLibraryBannerContent: Bool {
@@ -4086,6 +4105,142 @@ final class InstallViewModel: ObservableObject {
             let nsErr = err as NSError
             libraryImportError = nsErr.localizedDescription
             appendLog("Import & select failed: \(nsErr.localizedDescription)")
+        }
+    }
+
+    func handleLibraryIpaBatchImport(_ result: Result<[URL], Error>) {
+        libraryImportMessage = nil
+        libraryImportError = nil
+
+        switch result {
+        case .success(let urls):
+            let ipaURLs = urls.filter { $0.pathExtension.lowercased() == "ipa" }
+            let rejected = urls.count - ipaURLs.count
+            if rejected > 0 {
+                appendLog("Batch import skipped \(rejected) non-IPA file(s)")
+            }
+            guard !ipaURLs.isEmpty else {
+                libraryImportError = "Please select valid .ipa files."
+                return
+            }
+
+            isImportingToLibrary = true
+            let stagingDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("IPAImportBatch-\(UUID().uuidString)", isDirectory: true)
+            try? FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+
+            var stagedURLs: [URL] = []
+            for url in ipaURLs {
+                let didAccess = url.startAccessingSecurityScopedResource()
+                let destination = stagingDir.appendingPathComponent("\(UUID().uuidString).ipa")
+                do {
+                    try FileManager.default.copyItem(at: url, to: destination)
+                    stagedURLs.append(destination)
+                } catch {
+                    appendLog("Batch import failed to stage \(url.lastPathComponent): \(error.localizedDescription)")
+                }
+                if didAccess {
+                    url.stopAccessingSecurityScopedResource()
+                }
+            }
+
+            guard !stagedURLs.isEmpty else {
+                isImportingToLibrary = false
+                try? FileManager.default.removeItem(at: stagingDir)
+                return
+            }
+
+            appendLog("Batch importing \(stagedURLs.count) IPA file(s)")
+            Task {
+                await processLibraryIPABatch(stagedURLs, cleanupDir: stagingDir)
+            }
+        case .failure(let err):
+            if err is CancellationError { return }
+            let nsErr = err as NSError
+            libraryImportError = nsErr.localizedDescription
+            appendLog("Batch library import failed: \(nsErr.localizedDescription)")
+        }
+    }
+
+    private func processLibraryIPABatch(_ stagedURLs: [URL], cleanupDir: URL) async {
+        defer {
+            try? FileManager.default.removeItem(at: cleanupDir)
+            isImportingToLibrary = false
+        }
+
+        let total = stagedURLs.count
+        var importedCount = 0
+        var failedCount = 0
+        var insertIndex = 0
+
+        for (index, stagedURL) in stagedURLs.enumerated() {
+            libraryImportMessage = "Importing \(index + 1) of \(total)…"
+
+            do {
+                let (digest, metadata) = try await Task.detached(priority: .userInitiated) { () -> (String, IPAMetadata) in
+                    guard Self.isReadableFile(at: stagedURL) else {
+                        throw IPAParserError.unreadableFile
+                    }
+                    let digest = try IPAHasher.sha256Hex(forFileAt: stagedURL)
+                    let metadata = try IPAParser.parse(ipaURL: stagedURL, alreadyScoped: true)
+                    return (digest, metadata)
+                }.value
+
+                if let existing = findDuplicateLibraryItem(sha256: digest) {
+                    appendLog("Batch import skipped duplicate of \(existing.appName) v\(existing.formattedVersion)")
+                    continue
+                }
+
+                let itemId = UUID()
+                let libraryDir = try Self.libraryDir()
+                let destURL = libraryDir.appendingPathComponent("\(itemId.uuidString).ipa")
+                try FileManager.default.copyItem(at: stagedURL, to: destURL)
+
+                var iconFileName: String?
+                if let icon = metadata.icon, let pngData = icon.pngData() {
+                    let iconsDir = try Self.libraryIconsDir()
+                    let name = "\(itemId.uuidString).png"
+                    try? pngData.write(to: iconsDir.appendingPathComponent(name), options: .atomic)
+                    iconFileName = name
+                    libraryIconsCache[itemId] = icon
+                }
+
+                let newItem = LibraryAppItem(
+                    id: itemId,
+                    appName: metadata.appName,
+                    bundleIdentifier: metadata.bundleIdentifier,
+                    version: metadata.version,
+                    buildNumber: metadata.buildNumber,
+                    minimumOSVersion: metadata.minimumOSVersion,
+                    compatibility: metadata.compatibility,
+                    fileSizeBytes: metadata.fileSizeBytes,
+                    fairPlayLabel: metadata.fairPlayStatus.displayLabel,
+                    storedFileName: destURL.lastPathComponent,
+                    iconFileName: iconFileName,
+                    importedAt: Date(),
+                    sha256: digest
+                )
+
+                importedApps.insert(newItem, at: min(insertIndex, importedApps.count))
+                insertIndex += 1
+                importedCount += 1
+                appendLog("Batch imported: \(newItem.appName) (\(newItem.bundleIdentifier)) v\(newItem.formattedVersion)")
+                refreshLibraryCatalogBadge(for: newItem.bundleIdentifier, fairPlayLabel: newItem.fairPlayLabel)
+            } catch {
+                failedCount += 1
+                appendLog("Batch import failed for \(stagedURL.lastPathComponent): \(error.localizedDescription)")
+            }
+        }
+
+        saveLibraryIndex()
+        refreshLibraryInstalledStatuses()
+
+        if importedCount > 0 {
+            libraryImportMessage = failedCount > 0
+                ? "Imported \(importedCount) of \(total) apps (\(failedCount) failed)"
+                : "Imported \(importedCount) app\(importedCount == 1 ? "" : "s")"
+        } else {
+            libraryImportError = "No IPA files could be imported."
         }
     }
 
