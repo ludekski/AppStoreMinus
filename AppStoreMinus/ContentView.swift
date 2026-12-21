@@ -1551,6 +1551,23 @@ private nonisolated func resolveInstallAction(
     return .reinstall
 }
 
+private nonisolated func matchesInstalledVersion(
+    itemVersion: String,
+    itemBuild: String,
+    status: InstalledAppStatus?
+) -> Bool {
+    guard let status, status.installed, !status.short_version.isEmpty else {
+        return false
+    }
+    if status.short_version != itemVersion {
+        return false
+    }
+    if !itemBuild.isEmpty && !status.build_version.isEmpty {
+        return status.build_version == itemBuild
+    }
+    return true
+}
+
 // MARK: - Pairing classification
 
 enum PairingKind: Equatable {
@@ -3976,9 +3993,23 @@ final class InstallViewModel: ObservableObject {
                 self.appendLog("VPN status (\(reason)) → \(active ? "active" : "inactive")")
 
                 if active && previous != .active {
+                    self.isInstalled = false
+                    self.libraryInstalledIds.removeAll()
                     if let metadata = self.ipaMetadata {
                         self.checkInstalledStatusIfPossible(for: metadata)
                     }
+                    self.refreshLibraryInstalledStatuses()
+                }
+            }
+
+            let manualRefresh = reason == "tap" || reason == "settings_tap" || reason.hasSuffix("pull_to_refresh")
+            if manualRefresh {
+                self.isInstalled = false
+                self.libraryInstalledIds.removeAll()
+                if let metadata = self.ipaMetadata {
+                    self.checkInstalledStatusIfPossible(for: metadata)
+                }
+                if !self.isAppsSearchActive {
                     self.refreshLibraryInstalledStatuses()
                 }
             }
@@ -4003,6 +4034,20 @@ final class InstallViewModel: ObservableObject {
         }
 
         if active && previous != .active {
+            self.isInstalled = false
+            self.libraryInstalledIds.removeAll()
+            if let metadata = self.ipaMetadata {
+                self.checkInstalledStatusIfPossible(for: metadata)
+            }
+            if !self.isAppsSearchActive {
+                self.refreshLibraryInstalledStatuses()
+            }
+        }
+
+        let manualRefresh = reason == "tap" || reason == "settings_tap" || reason.hasSuffix("pull_to_refresh")
+        if manualRefresh {
+            self.isInstalled = false
+            self.libraryInstalledIds.removeAll()
             if let metadata = self.ipaMetadata {
                 self.checkInstalledStatusIfPossible(for: metadata)
             }
@@ -4027,6 +4072,8 @@ final class InstallViewModel: ObservableObject {
                     let previous = self.vpnStatus
                     self.vpnStatus = nextStatus
                     if active && previous != .active {
+                        self.isInstalled = false
+                        self.libraryInstalledIds.removeAll()
                         if let metadata = self.ipaMetadata {
                             self.checkInstalledStatusIfPossible(for: metadata)
                         }
@@ -4513,6 +4560,7 @@ final class InstallViewModel: ObservableObject {
     func refreshLibraryInstalledStatuses() {
         guard pairingKind.allowsInstall, let pairingPath = pairingURL?.path else {
             libraryCheckingIds.removeAll()
+            libraryInstalledIds.removeAll()
             return
         }
         let items = importedApps.filter {
@@ -4526,8 +4574,9 @@ final class InstallViewModel: ObservableObject {
         Task {
             var nextStatuses: [UUID: InstalledAppStatus] = [:]
             var nextActions: [UUID: InstallAction] = [:]
+            var nextInstalledIds: Set<UUID> = []
 
-            await withTaskGroup(of: (UUID, InstalledAppStatus?, InstallAction).self) { group in
+            await withTaskGroup(of: (UUID, InstalledAppStatus?, InstallAction, Bool).self) { group in
                 for item in items {
                     group.addTask {
                         let status = await Task.detached(priority: .utility) {
@@ -4543,12 +4592,18 @@ final class InstallViewModel: ObservableObject {
                                 installed: $0
                             )
                         } ?? .install
-                        return (item.id, status, action)
+                        let matchesCurrent = matchesInstalledVersion(
+                            itemVersion: item.version,
+                            itemBuild: item.buildNumber,
+                            status: status
+                        )
+                        return (item.id, status, action, matchesCurrent)
                     }
                 }
-                for await (id, status, action) in group {
+                for await (id, status, action, matchesCurrent) in group {
                     if let status { nextStatuses[id] = status }
                     nextActions[id] = action
+                    if matchesCurrent { nextInstalledIds.insert(id) }
                 }
             }
 
@@ -4556,6 +4611,7 @@ final class InstallViewModel: ObservableObject {
             guard !Task.isCancelled else { return }
             libraryInstalledStatuses.merge(nextStatuses) { _, new in new }
             libraryInstallActions.merge(nextActions) { _, new in new }
+            libraryInstalledIds = libraryInstalledIds.subtracting(ids).union(nextInstalledIds)
         }
     }
 
@@ -4925,6 +4981,7 @@ final class InstallViewModel: ObservableObject {
     private func checkInstalledStatusIfPossible(for metadata: IPAMetadata) {
         installedStatus = nil
         installAction = .install
+        isInstalled = false
 
         guard pairingKind.allowsInstall,
               let pairingPath = pairingURL?.path,
@@ -4959,6 +5016,11 @@ final class InstallViewModel: ObservableObject {
                 installed: status
             )
             self.installAction = action
+            self.isInstalled = matchesInstalledVersion(
+                itemVersion: metadata.version,
+                itemBuild: metadata.buildNumber,
+                status: status
+            )
 
             if status.installed {
                 self.appendLog("App already installed (v\(status.short_version) (\(status.build_version))) → Action: \(action.buttonTitle)")
