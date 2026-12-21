@@ -3477,7 +3477,7 @@ struct ContentView: View {
                                             Image(systemName: "ellipsis.circle")
                                                 .font(.title3)
                                                 .imageScale(.large)
-                                                .foregroundStyle(.primary)
+                                                .foregroundStyle(.secondary)
                                                 .frame(width: 44, height: 44, alignment: .trailing)
                                                 .contentShape(Rectangle())
                                         }
@@ -3526,6 +3526,12 @@ struct ContentView: View {
                             }
                         }
                         .listStyle(.insetGrouped)
+                        .refreshable {
+                            await vm.refreshVpnStatusAsync(reason: "apps_pull_to_refresh")
+                            if vm.vpnStatus == .active && !vm.isAppsSearchActive {
+                                vm.refreshLibraryInstalledStatuses()
+                            }
+                        }
                     }
                 }
             }
@@ -3629,6 +3635,9 @@ struct ContentView: View {
                 Toggle("Show Log", isOn: $vm.showLog)
             }
         }
+        .refreshable {
+            await vm.refreshVpnStatusAsync(reason: "settings_pull_to_refresh")
+        }
     }
 
     private var pairingStatusButton: some View {
@@ -3669,30 +3678,20 @@ struct ContentView: View {
     }
 
     private var appsPairingStatusButton: some View {
-        Button {
-            triggerTemporaryExpansion(
-                isExpanded: $isPairingExpanded,
-                taskStorage: &pairingCollapseTask,
-                otherIsExpanded: $isVpnExpanded,
-                otherTaskStorage: &vpnCollapseTask
-            )
-        } label: {
-            ExpandableStatusPill(
-                systemImage: vm.pairingKind.statusIcon,
-                tintColor: vm.pairingKind.statusColor,
-                text: vm.pairingKind.statusText,
-                isExpanded: isPairingExpanded,
-                iconSize: 20,
-                iconFont: .subheadline.weight(.semibold),
-                textFont: .caption.weight(.medium),
-                horizontalPaddingCollapsed: 10,
-                horizontalPaddingExpanded: 12,
-                verticalPadding: 7,
-                expandedSpacing: 8
-            )
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("\(vm.pairingKind.statusText). Tap to show status.")
+        ExpandableStatusPill(
+            systemImage: vm.pairingKind.statusIcon,
+            tintColor: vm.pairingKind.statusColor,
+            text: vm.pairingKind.statusText,
+            isExpanded: false,
+            iconSize: 20,
+            iconFont: .subheadline.weight(.semibold),
+            textFont: .caption.weight(.medium),
+            horizontalPaddingCollapsed: 10,
+            horizontalPaddingExpanded: 12,
+            verticalPadding: 7,
+            expandedSpacing: 8
+        )
+        .accessibilityLabel("\(vm.pairingKind.statusText). Pairing status.")
     }
 
     private var appsVpnStatusButton: some View {
@@ -3806,6 +3805,9 @@ struct ContentView: View {
                 }
             }
             .padding(.vertical)
+        }
+        .refreshable {
+            await vm.refreshVpnStatusAsync(reason: "install_pull_to_refresh")
         }
     }
 }
@@ -3979,6 +3981,33 @@ final class InstallViewModel: ObservableObject {
                     }
                     self.refreshLibraryInstalledStatuses()
                 }
+            }
+        }
+    }
+
+    func refreshVpnStatusAsync(reason: String = "pull_to_refresh") async {
+        vpnPollTask?.cancel()
+        vpnStatus = .checking
+
+        let active = await Task.detached(priority: .utility) {
+            await VpnTunnelMonitor.checkTunnelActive()
+        }.value
+
+        guard !Task.isCancelled else { return }
+        let nextStatus: VpnTunnelStatus = active ? .active : .inactive
+        let previous = self.vpnStatus
+        self.vpnStatus = nextStatus
+
+        if previous != nextStatus {
+            self.appendLog("VPN status (\(reason)) → \(active ? "active" : "inactive")")
+        }
+
+        if active && previous != .active {
+            if let metadata = self.ipaMetadata {
+                self.checkInstalledStatusIfPossible(for: metadata)
+            }
+            if !self.isAppsSearchActive {
+                self.refreshLibraryInstalledStatuses()
             }
         }
     }
