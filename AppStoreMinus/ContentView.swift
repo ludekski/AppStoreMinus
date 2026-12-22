@@ -1030,23 +1030,74 @@ private struct IPADetailSheet: View {
     var onExportVersion: ((LibraryAppItem) -> Void)? = nil
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            VStack(alignment: .leading, spacing: 20) {
-                HStack {
-                    Spacer()
-                    Button {
-                        dismiss()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 30, height: 30)
-                            .background(Color(.tertiarySystemFill))
-                            .clipShape(Circle())
-                    }
-                    .accessibilityLabel("Close details")
+        Group {
+            if #available(iOS 16, *) {
+                NavigationStack {
+                    sheetContent
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            if #available(iOS 17.5, *) {
+                                ToolbarItem(placement: .topBarTrailing) {
+                                    closeButton
+                                }
+                            } else {
+                                ToolbarItem(placement: .navigationBarTrailing) {
+                                    closeButton
+                                }
+                            }
+                        }
                 }
+            } else {
+                NavigationView {
+                    sheetContent
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            ToolbarItem(placement: .navigationBarTrailing) {
+                                closeButton
+                            }
+                        }
+                }
+                .navigationViewStyle(.stack)
+            }
+        }
+        .alert(
+            pendingDeleteVersion.map { "Delete v\($0.formattedVersion)?" } ?? "",
+            isPresented: $isDeleteVersionAlertPresented,
+            presenting: pendingDeleteVersion
+        ) { item in
+            Button("Cancel", role: .cancel) {
+                pendingDeleteVersion = nil
+            }
+            Button("Delete", role: .destructive) {
+                onDeleteVersion?(item)
+                pendingDeleteVersion = nil
+            }
+        } message: { item in
+            Text("Remove this imported version of \(item.appName) from your local library?")
+        }
+    }
 
+    @ViewBuilder
+    private var closeButton: some View {
+        if #available(iOS 26, *) {
+            Button(role: .close) {
+                dismiss()
+            }
+        } else {
+            Button(role: .cancel) {
+                dismiss()
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .symbolRenderingMode(.hierarchical)
+                    .foregroundStyle(.secondary)
+            }
+            .accessibilityLabel("Close")
+        }
+    }
+
+    private var sheetContent: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 16) {
                 HStack(alignment: .center, spacing: 16) {
                     Group {
                         if let icon = metadata.icon {
@@ -1105,7 +1156,7 @@ private struct IPADetailSheet: View {
                 }
             }
             .padding(.horizontal, 20)
-            .padding(.top, 20)
+            .padding(.top, 4)
 
             if !libraryVersions.isEmpty {
                 TabView(selection: $selectedTab) {
@@ -1140,21 +1191,6 @@ private struct IPADetailSheet: View {
             }
         }
         .background(Color(.systemGroupedBackground))
-        .alert(
-            pendingDeleteVersion.map { "Delete v\($0.formattedVersion)?" } ?? "",
-            isPresented: $isDeleteVersionAlertPresented,
-            presenting: pendingDeleteVersion
-        ) { item in
-            Button("Cancel", role: .cancel) {
-                pendingDeleteVersion = nil
-            }
-            Button("Delete", role: .destructive) {
-                onDeleteVersion?(item)
-                pendingDeleteVersion = nil
-            }
-        } message: { item in
-            Text("Remove this imported version of \(item.appName) from your local library?")
-        }
     }
 
     @ViewBuilder
@@ -3338,7 +3374,7 @@ struct ContentView: View {
                                             }
                                         )
                                         .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                                            Button(role: .destructive) {
+                                            Button {
                                                 pendingGroupDelete = PendingGroupDelete(
                                                     bundleIdentifier: group.bundleIdentifier,
                                                     appName: group.latest.appName,
@@ -3348,6 +3384,7 @@ struct ContentView: View {
                                             } label: {
                                                 Label("Delete", systemImage: "trash")
                                             }
+                                            .tint(.red)
                                         }
                                         .contextMenu {
                                             Button {
