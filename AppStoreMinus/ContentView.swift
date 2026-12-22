@@ -794,91 +794,6 @@ private struct ExpandableStatusPill: View {
     }
 }
 
-private struct SwipeToDeleteRow<Content: View>: View {
-    let onRequestDelete: () -> Void
-    @Binding var resetToken: Int
-    @ViewBuilder let content: () -> Content
-
-    @State private var offsetX: CGFloat = 0
-    @State private var isDeleting = false
-
-    private let deleteThreshold: CGFloat = -96
-    private let revealWidth: CGFloat = 80
-
-    var body: some View {
-        ZStack(alignment: .trailing) {
-            HStack {
-                Spacer()
-                Button(role: .destructive) {
-                    requestDelete()
-                } label: {
-                    Image(systemName: "trash.fill")
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: max(revealWidth, -offsetX))
-                        .frame(maxHeight: .infinity)
-                }
-                .background(Color.red)
-            }
-
-            // Foreground row
-            content()
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color(.secondarySystemBackground))
-                .offset(x: offsetX)
-                .gesture(
-                    DragGesture(minimumDistance: 16, coordinateSpace: .local)
-                        .onChanged { value in
-                            guard !isDeleting else { return }
-                            let dx = value.translation.width
-                            let dy = value.translation.height
-                            // Only capture predominantly horizontal left swipes
-                            guard abs(dx) > abs(dy), dx < 0 else { return }
-                            offsetX = max(dx, -160)
-                        }
-                        .onEnded { value in
-                            guard !isDeleting else { return }
-                            let dx = value.translation.width
-                            if dx <= deleteThreshold {
-                                requestDelete()
-                            } else if dx <= -revealWidth * 0.6 {
-                                withAnimation(.snappy(duration: 0.22)) {
-                                    offsetX = -revealWidth
-                                }
-                            } else {
-                                withAnimation(.snappy(duration: 0.22)) {
-                                    offsetX = 0
-                                }
-                            }
-                        }
-                )
-                .onTapGesture {
-                    if offsetX != 0 {
-                        withAnimation(.snappy(duration: 0.2)) {
-                            offsetX = 0
-                        }
-                    }
-                }
-        }
-        .clipped()
-        .onChange(of: resetToken) { _ in
-            isDeleting = false
-            withAnimation(.snappy(duration: 0.22)) {
-                offsetX = 0
-            }
-        }
-    }
-
-    private func requestDelete() {
-        guard !isDeleting else { return }
-        isDeleting = true
-        withAnimation(.snappy(duration: 0.2)) {
-            offsetX = -revealWidth
-        }
-        onRequestDelete()
-    }
-}
-
 private struct LibraryAppRow: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
@@ -1089,7 +1004,6 @@ private struct IPADetailSheet: View {
     @State private var selectedTab: DetailSheetTab = .overview
     @State private var pendingDeleteVersion: LibraryAppItem?
     @State private var isDeleteVersionAlertPresented = false
-    @State private var swipeResetToken: Int = 0
 
     let metadata: IPAMetadata
     let sourceFileName: String
@@ -1116,7 +1030,7 @@ private struct IPADetailSheet: View {
     var onExportVersion: ((LibraryAppItem) -> Void)? = nil
 
     var body: some View {
-        ScrollView {
+        VStack(alignment: .leading, spacing: 16) {
             VStack(alignment: .leading, spacing: 20) {
                 HStack {
                     Spacer()
@@ -1189,14 +1103,41 @@ private struct IPADetailSheet: View {
                     }
                     .pickerStyle(.segmented)
                 }
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 20)
 
-                if selectedTab == .versions && !libraryVersions.isEmpty {
-                    versionsContent
-                } else {
-                    overviewContent
+            if !libraryVersions.isEmpty {
+                TabView(selection: $selectedTab) {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 20) {
+                            overviewContent
+                        }
+                        .padding(.horizontal, 20)
+                        .padding(.bottom, 20)
+                    }
+                    .tag(DetailSheetTab.overview)
+
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 20) {
+                            versionsContent
+                        }
+                        .padding(.horizontal, 20)
+                        .padding(.bottom, 20)
+                    }
+                    .tag(DetailSheetTab.versions)
+                }
+                .tabViewStyle(.page(indexDisplayMode: .never))
+                .animation(.snappy(duration: 0.25), value: selectedTab)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 20) {
+                        overviewContent
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 20)
                 }
             }
-            .padding(20)
         }
         .background(Color(.systemGroupedBackground))
         .alert(
@@ -1205,7 +1146,6 @@ private struct IPADetailSheet: View {
             presenting: pendingDeleteVersion
         ) { item in
             Button("Cancel", role: .cancel) {
-                swipeResetToken += 1
                 pendingDeleteVersion = nil
             }
             Button("Delete", role: .destructive) {
@@ -1337,14 +1277,7 @@ private struct IPADetailSheet: View {
                     let itemInstalled = libraryInstalledIds.contains(versionItem.id)
                     let itemCanInstall = canInstallVersion?(versionItem) ?? false
 
-                    SwipeToDeleteRow(
-                        onRequestDelete: {
-                            pendingDeleteVersion = versionItem
-                            isDeleteVersionAlertPresented = true
-                        },
-                        resetToken: $swipeResetToken
-                    ) {
-                        VStack(spacing: 8) {
+                    VStack(spacing: 8) {
                             HStack(spacing: 12) {
                                 VStack(alignment: .leading, spacing: 4) {
                                     HStack(spacing: 6) {
@@ -1428,7 +1361,6 @@ private struct IPADetailSheet: View {
                                 }
                             }
                         }
-                    }
 
                     if index < libraryVersions.count - 1 {
                         Divider().padding(.leading, 14)
