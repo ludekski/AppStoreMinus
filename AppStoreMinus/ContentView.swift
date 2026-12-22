@@ -2521,6 +2521,7 @@ struct ContentView: View {
         .onChange(of: scenePhase) { newPhase in
             if newPhase == .active {
                 vm.refreshVpnStatus(reason: "foreground")
+                vm.refreshStorageUsage()
             }
         }
         .onChange(of: selectedTab) { newTab in
@@ -3580,6 +3581,85 @@ struct ContentView: View {
             } footer: {
                 Text("LocalDevVPN or SideStore VPN must be active to communicate with the device")
             }
+            Section {
+                HStack(spacing: 10) {
+                    Image(systemName: "internaldrive")
+                        .foregroundStyle(.secondary)
+                        .font(.body)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Cache")
+                            .font(.body)
+                        Text(vm.formattedCacheSize)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+
+                    Spacer()
+
+                    Button(role: .destructive) {
+                        vm.clearCacheFiles()
+                    } label: {
+                        if vm.isClearingCache {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Text("Clear")
+                        }
+                    }
+                    .disabled(vm.isClearingCache || vm.cacheBytes == 0)
+                }
+
+                HStack(spacing: 10) {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .foregroundStyle(.secondary)
+                        .font(.body)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Temporary Files")
+                            .font(.body)
+                        Text(vm.formattedTempSize)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+
+                    Spacer()
+
+                    Button(role: .destructive) {
+                        vm.clearTempFiles()
+                    } label: {
+                        if vm.isClearingCache {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Text("Clear")
+                        }
+                    }
+                    .disabled(vm.isClearingCache || vm.tempBytes == 0 || vm.isImportingToLibrary)
+                }
+
+                if let cacheError = vm.cacheClearError {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text(cacheError)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Dismiss") {
+                            vm.cacheClearError = nil
+                        }
+                        .font(.caption)
+                    }
+                }
+            } header: {
+                Text("Storage Management")
+            } footer: {
+                Text("Removes temporary IPA staging, export archives, and cached data")
+            }
+
             Section("Diagnostics") {
                 Toggle("Show Log", isOn: $vm.showLog)
             }
@@ -3799,6 +3879,19 @@ final class InstallViewModel: ObservableObject {
     }
     private var libraryCatalogCheckedIds: Set<String> = []
 
+    @Published var cacheBytes: Int64 = 0
+    @Published var tempBytes: Int64 = 0
+    @Published var isClearingCache = false
+    @Published var cacheClearError: String?
+
+    var formattedCacheSize: String {
+        ByteCountFormatter.string(fromByteCount: cacheBytes, countStyle: .file)
+    }
+
+    var formattedTempSize: String {
+        ByteCountFormatter.string(fromByteCount: tempBytes, countStyle: .file)
+    }
+
     private var pairingURL: URL?
     private var hasActiveIpaSecurityScope = false
     private var delistedLookupTask: Task<Void, Never>?
@@ -3893,6 +3986,7 @@ final class InstallViewModel: ObservableObject {
         refreshVpnStatus(reason: "launch")
         refreshLibraryInstalledStatuses()
         refreshLibraryCatalogBadges()
+        refreshStorageUsage()
     }
 
     deinit {
@@ -4280,6 +4374,7 @@ final class InstallViewModel: ObservableObject {
 
         saveLibraryIndex()
         refreshLibraryInstalledStatuses()
+        refreshStorageUsage()
 
         if importedCount > 0 {
             libraryImportMessage = failedCount > 0
@@ -4487,6 +4582,8 @@ final class InstallViewModel: ObservableObject {
             checkInstalledStatusIfPossible(for: pending.metadata)
             checkAppStoreListingIfPossible(for: pending.metadata)
         }
+
+        refreshStorageUsage()
     }
 
     func refreshLibraryInstalledStatuses() {
@@ -4623,6 +4720,7 @@ final class InstallViewModel: ObservableObject {
         if let dir = item.cleanupDirectory {
             try? FileManager.default.removeItem(at: dir)
         }
+        refreshStorageUsage()
     }
 
     func refreshLibraryInstalledStatus(for item: LibraryAppItem) {
@@ -5106,6 +5204,158 @@ final class InstallViewModel: ObservableObject {
         pendingLibraryLogLines.removeAll(keepingCapacity: true)
         logBufferLock.unlock()
         libraryInstallLog = ""
+    }
+
+    struct CacheClearReport: Sendable {
+        let removedCount: Int
+        let failedItems: [String]
+        let freedBytes: Int64
+    }
+
+    // MARK: - Storage Management
+
+    func refreshStorageUsage() {
+        Task {
+            let (cache, temp) = await Task.detached(priority: .utility) {
+                (Self.computeDirectoryBytes(at: Self.cachesDirectory),
+                 Self.computeDirectoryBytes(at: FileManager.default.temporaryDirectory))
+            }.value
+            guard !Task.isCancelled else { return }
+            cacheBytes = cache
+            tempBytes = temp
+        }
+    }
+
+    func clearCacheFiles() {
+        clearStorage(at: Self.cachesDirectory, label: "cache")
+    }
+
+    func clearTempFiles() {
+        clearStorage(at: FileManager.default.temporaryDirectory, label: "temporary files")
+    }
+
+    private func clearStorage(at directory: URL?, label: String) {
+        guard !isClearingCache, let directory else { return }
+        isClearingCache = true
+        cacheClearError = nil
+
+        Task {
+            let report = await Task.detached(priority: .userInitiated) { () -> CacheClearReport in
+                let before = Self.computeDirectoryBytes(at: directory)
+                let result = Self.removeContents(of: directory)
+                let after = Self.computeDirectoryBytes(at: directory)
+                return CacheClearReport(
+                    removedCount: result.removedCount,
+                    failedItems: result.failures,
+                    freedBytes: max(0, before - after)
+                )
+            }.value
+
+            isClearingCache = false
+            let freedText = ByteCountFormatter.string(fromByteCount: report.freedBytes, countStyle: .file)
+
+            if report.failedItems.isEmpty {
+                appendLog("Cleared \(label) (\(report.removedCount) items, freed \(freedText)).")
+            } else {
+                let sample = report.failedItems.prefix(3).joined(separator: "; ")
+                let suffix = report.failedItems.count > 3 ? " (+\(report.failedItems.count - 3) more)" : ""
+                let message = "Partial clear of \(label): \(report.failedItems.count) item(s) could not be removed (\(sample)\(suffix))."
+                cacheClearError = message
+                appendLog(message)
+            }
+
+            refreshStorageUsage()
+        }
+    }
+
+    nonisolated private static var cachesDirectory: URL? {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+    }
+
+    nonisolated private static func computeDirectoryBytes(at directory: URL?) -> Int64 {
+        guard let directory else { return 0 }
+        let fm = FileManager.default
+        var total: Int64 = 0
+
+        guard let enumerator = fm.enumerator(
+            at: directory,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileAllocatedSizeKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else { return 0 }
+
+        for case let fileURL as URL in enumerator {
+            guard let values = try? fileURL.resourceValues(
+                forKeys: [.isRegularFileKey, .fileAllocatedSizeKey, .fileSizeKey]
+            ), values.isRegularFile == true else { continue }
+            let size = values.fileAllocatedSize ?? values.fileSize ?? 0
+            total += Int64(size)
+        }
+        return total
+    }
+
+    nonisolated private static func removeContents(of directory: URL) -> (removedCount: Int, failures: [String]) {
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: []
+        ) else {
+            return (0, ["\(directory.lastPathComponent) (could not list contents)"])
+        }
+
+        var removed = 0
+        var failures: [String] = []
+
+        for entry in entries {
+            do {
+                try removeItemForce(at: entry)
+                removed += 1
+            } catch {
+                let nsErr = error as NSError
+                if nsErr.code == NSFileNoSuchFileError {
+                    removed += 1
+                    continue
+                }
+                failures.append("\(entry.lastPathComponent) [\(nsErr.domain) \(nsErr.code): \(nsErr.localizedDescription)]")
+            }
+        }
+
+        return (removed, failures)
+    }
+
+    nonisolated private static func removeItemForce(at url: URL) throws {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        if fm.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
+            if let children = try? fm.contentsOfDirectory(
+                at: url,
+                includingPropertiesForKeys: nil,
+                options: []
+            ) {
+                for child in children {
+                    try? removeItemForce(at: child)
+                }
+            }
+        }
+
+        try? fm.setAttributes([.immutable: false], ofItemAtPath: url.path)
+
+        do {
+            try fm.removeItem(at: url)
+        } catch {
+            var coordError: NSError?
+            var deleteError: Error?
+            let coordinator = NSFileCoordinator(filePresenter: nil)
+            coordinator.coordinate(writingItemAt: url, options: .forDeleting, error: &coordError) { target in
+                do {
+                    try fm.removeItem(at: target)
+                } catch {
+                    deleteError = error
+                }
+            }
+            if let coordError { throw coordError }
+            if let deleteError { throw deleteError }
+        }
     }
 
     private func appendLog(_ line: String) {
