@@ -14,6 +14,7 @@
 
 /* Begin PBXFileReference section */
 		000000000000000000000120 /* AppStoreMinus.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = AppStoreMinus.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		8205AEBB30DB7E6E00C862CC /* TrollStore.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = TrollStore.entitlements; sourceTree = "<group>"; };
 		821F77DA30D04817000D0E8A /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		821F77DC30D04BF3000D0E8A /* Launch Screen.storyboard */ = {isa = PBXFileReference; lastKnownFileType = file.storyboard; path = "Launch Screen.storyboard"; sourceTree = "<group>"; };
 		B72FD3D7733FA9DE7C6711E9 /* appstore_minus.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; name = appstore_minus.h; path = AppStoreMinusBridge/include/appstore_minus.h; sourceTree = "<group>"; };
@@ -58,6 +59,7 @@
 				821F77DA30D04817000D0E8A /* Assets.xcassets */,
 				941AAEF73A877FD59C59A33E /* AppStoreMinus */,
 				82D4C61630CB806D00665B19 /* rust */,
+				8205AEBB30DB7E6E00C862CC /* TrollStore.entitlements */,
 				C9B8EB7385A5BC8A77997FCF /* Frameworks */,
 				94CF959687E8A09820A953D6 /* Products */,
 			);
@@ -176,7 +178,7 @@
 				"LD_RUNPATH_SEARCH_PATHS[sdk=macosx*]" = "@executable_path/../Frameworks";
 				LIBRARY_SEARCH_PATHS = "$(SRCROOT)/AppStoreMinusBridge/lib";
 				MACOSX_DEPLOYMENT_TARGET = "$(RECOMMENDED_MACOSX_DEPLOYMENT_TARGET)";
-				MARKETING_VERSION = 0.1.1;
+				MARKETING_VERSION = "0.1.1-t";
 				ONLY_ACTIVE_ARCH = YES;
 				"PRODUCT_BUNDLE_IDENTIFIER[sdk=iphoneos*]" = com.ludekski.AppStoreMinus;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -234,7 +236,7 @@
 				"LD_RUNPATH_SEARCH_PATHS[sdk=macosx*]" = "@executable_path/../Frameworks";
 				LIBRARY_SEARCH_PATHS = "$(SRCROOT)/AppStoreMinusBridge/lib";
 				MACOSX_DEPLOYMENT_TARGET = "$(RECOMMENDED_MACOSX_DEPLOYMENT_TARGET)";
-				MARKETING_VERSION = 0.1.1;
+				MARKETING_VERSION = "0.1.1-t";
 				"PRODUCT_BUNDLE_IDENTIFIER[sdk=iphoneos*]" = com.ludekski.AppStoreMinus;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				PROVISIONING_PROFILE_SPECIFIER = "";

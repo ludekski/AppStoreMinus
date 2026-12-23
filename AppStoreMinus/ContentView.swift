@@ -356,7 +356,7 @@ private enum FairPlayInspector {
     nonisolated private static let fatMagic32: UInt32 = 0xCAFEBABE
     nonisolated private static let fatCigam32: UInt32 = 0xBEBAFECA
     nonisolated private static let fatMagic64: UInt32 = 0xCAFEBABF
-    nonisolated private static let fatCigam64: UInt32 = 0xBFBFAFE2
+    nonisolated private static let fatCigam64: UInt32 = 0xBFBAFECA
 
     // Load command IDs
     nonisolated private static let lcEncryptionInfo32: UInt32 = 0x21
@@ -368,29 +368,28 @@ private enum FairPlayInspector {
         let rawMagic = data.readUInt32BE(at: 0)
         switch rawMagic {
         case fatMagic32, fatCigam32:
-            return inspectFat32(data: data, swap: rawMagic == fatCigam32)
+            return inspectFat32(data: data, bigEndian: rawMagic == fatMagic32)
         case fatMagic64, fatCigam64:
-            return inspectFat64(data: data, swap: rawMagic == fatCigam64)
+            return inspectFat64(data: data, bigEndian: rawMagic == fatMagic64)
         default:
             return inspectThinMachO(data: data, offset: 0)
         }
     }
 
-    nonisolated private static func inspectFat32(data: Data, swap: Bool) -> FairPlayStatus {
+    nonisolated private static func inspectFat32(data: Data, bigEndian: Bool) -> FairPlayStatus {
         guard data.count >= 8 else { return .unknown }
-        let archCount = Int(readUInt32(data, at: 4, swap: swap))
+        let archCount = Int(readUInt32(data, at: 4, swap: bigEndian))
         let archSize = 20
-        guard 8 + archCount * archSize <= data.count else { return .unknown }
+        guard archCount > 0, archCount <= 64, 8 + archCount * archSize <= data.count else { return .unknown }
 
         var sawDecrypted = false
         for i in 0..<archCount {
             let base = 8 + i * archSize
-            let sliceOffset = Int(readUInt32(data, at: base + 8, swap: swap))
-            let sliceSize = Int(readUInt32(data, at: base + 12, swap: swap))
-            guard sliceOffset >= 0, sliceSize > 0, sliceOffset + sliceSize <= data.count else { continue }
+            let sliceOffset = Int(readUInt32(data, at: base + 8, swap: bigEndian))
+            let sliceSize = Int(readUInt32(data, at: base + 12, swap: bigEndian))
+            guard sliceSize > 0, sliceOffset <= data.count - sliceSize else { continue }
 
-            let sliceData = data.subdata(in: sliceOffset..<(sliceOffset + sliceSize))
-            let status = inspectThinMachO(data: sliceData, offset: 0)
+            let status = inspectThinMachO(data: data, offset: sliceOffset, end: sliceOffset + sliceSize)
             if status == .encrypted {
                 return .encrypted
             } else if status == .decrypted {
@@ -400,21 +399,23 @@ private enum FairPlayInspector {
         return sawDecrypted ? .decrypted : .unknown
     }
 
-    nonisolated private static func inspectFat64(data: Data, swap: Bool) -> FairPlayStatus {
+    nonisolated private static func inspectFat64(data: Data, bigEndian: Bool) -> FairPlayStatus {
         guard data.count >= 8 else { return .unknown }
-        let archCount = Int(readUInt32(data, at: 4, swap: swap))
+        let archCount = Int(readUInt32(data, at: 4, swap: bigEndian))
         let archSize = 32
-        guard 8 + archCount * archSize <= data.count else { return .unknown }
+        guard archCount > 0, archCount <= 64, 8 + archCount * archSize <= data.count else { return .unknown }
 
         var sawDecrypted = false
         for i in 0..<archCount {
             let base = 8 + i * archSize
-            let sliceOffset = Int(readUInt64(data, at: base + 8, swap: swap))
-            let sliceSize = Int(readUInt64(data, at: base + 16, swap: swap))
-            guard sliceOffset >= 0, sliceSize > 0, sliceOffset + sliceSize <= data.count else { continue }
+            let sliceOffset = readUInt64(data, at: base + 8, swap: bigEndian)
+            let sliceSize = readUInt64(data, at: base + 16, swap: bigEndian)
+            guard sliceOffset <= UInt64(data.count),
+                  sliceSize > 0,
+                  sliceSize <= UInt64(data.count) - sliceOffset
+            else { continue }
 
-            let sliceData = data.subdata(in: sliceOffset..<(sliceOffset + sliceSize))
-            let status = inspectThinMachO(data: sliceData, offset: 0)
+            let status = inspectThinMachO(data: data, offset: Int(sliceOffset), end: Int(sliceOffset + sliceSize))
             if status == .encrypted {
                 return .encrypted
             } else if status == .decrypted {
@@ -424,8 +425,9 @@ private enum FairPlayInspector {
         return sawDecrypted ? .decrypted : .unknown
     }
 
-    nonisolated private static func inspectThinMachO(data: Data, offset: Int) -> FairPlayStatus {
-        guard offset >= 0, offset + 28 <= data.count else { return .unknown }
+    nonisolated private static func inspectThinMachO(data: Data, offset: Int, end: Int? = nil) -> FairPlayStatus {
+        let limit = min(end ?? data.count, data.count)
+        guard offset >= 0, offset + 28 <= limit else { return .unknown }
 
         let magic = data.readUInt32LE(at: offset)
         let ncmds: Int
@@ -448,13 +450,13 @@ private enum FairPlayInspector {
         var cursor = offset + headerSize
 
         for _ in 0..<ncmds {
-            guard cursor + 8 <= data.count else { break }
+            guard cursor + 8 <= limit else { break }
             let cmd = readUInt32(data, at: cursor, swap: swap)
             let cmdSize = Int(readUInt32(data, at: cursor + 4, swap: swap))
-            guard cmdSize >= 8, cursor + cmdSize <= data.count else { break }
+            guard cmdSize >= 8, cursor + cmdSize <= limit else { break }
 
             if cmd == lcEncryptionInfo32 || cmd == lcEncryptionInfo64 {
-                if cmdSize >= 20 {
+                if cmdSize >= 20, cursor + 20 <= limit {
                     let cryptId = readUInt32(data, at: cursor + 16, swap: swap)
                     return cryptId != 0 ? .encrypted : .decrypted
                 }
@@ -480,7 +482,7 @@ private enum FairPlayInspector {
     }
 }
 
-private enum ZipReader {
+enum ZipReader {
     struct Entry {
         let path: String
         let compressionMethod: UInt16
@@ -1536,18 +1538,61 @@ private nonisolated func matchesInstalledVersion(
     return true
 }
 
+// MARK: - TrollStore / TrollStore Lite Runtime Detection
+
+enum TrollStoreEnvironment {
+    static let isActive: Bool = {
+        let bundleParentURL = Bundle.main.bundleURL.deletingLastPathComponent()
+        let trollStoreMarker = bundleParentURL.appendingPathComponent("_TrollStore").path
+        let trollStoreLiteMarker = bundleParentURL.appendingPathComponent("_TrollStoreLite").path
+        let fm = FileManager.default
+        if fm.fileExists(atPath: trollStoreMarker) || fm.fileExists(atPath: trollStoreLiteMarker) {
+            return true
+        }
+        return hasNoSandboxEntitlement()
+    }()
+
+    private static func hasNoSandboxEntitlement() -> Bool {
+        typealias SecTaskCreateFromSelfFn = @convention(c) (CFAllocator?) -> AnyObject?
+        typealias SecTaskCopyValueForEntitlementFn = @convention(c) (AnyObject, CFString, UnsafeMutablePointer<Unmanaged<CFError>?>?) -> CFTypeRef?
+
+        guard let handle = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_LAZY),
+              let createSym = dlsym(handle, "SecTaskCreateFromSelf"),
+              let copySym = dlsym(handle, "SecTaskCopyValueForEntitlement")
+        else {
+            return false
+        }
+
+        let createFromSelf = unsafeBitCast(createSym, to: SecTaskCreateFromSelfFn.self)
+        let copyValueForEntitlement = unsafeBitCast(copySym, to: SecTaskCopyValueForEntitlementFn.self)
+
+        guard let task = createFromSelf(nil),
+              let value = copyValueForEntitlement(task, "com.apple.private.security.no-sandbox" as CFString, nil)
+        else {
+            return false
+        }
+
+        if CFGetTypeID(value) == CFBooleanGetTypeID() {
+            return CFBooleanGetValue((value as! CFBoolean))
+        }
+        return true
+    }
+}
+
 // MARK: - Pairing classification
 
 enum PairingKind: Equatable {
     case none
     case remote
     case lockdown
+    case trollstore
 
     var statusText: String {
         switch self {
         case .none: return "No Pairing"
         case .remote: return "Remote Pairing"
         case .lockdown: return "Lockdown Pairing"
+        case .trollstore: return "TrollStore"
         }
     }
 
@@ -1556,6 +1601,7 @@ enum PairingKind: Equatable {
         case .none: return "plus.diamond"
         case .remote: return "checkmark.seal.fill"
         case .lockdown: return "xmark.seal.fill"
+        case .trollstore: return "checkmark.seal.fill"
         }
     }
 
@@ -1564,10 +1610,11 @@ enum PairingKind: Equatable {
         case .none: return .accentColor
         case .remote: return .green
         case .lockdown: return .red
+        case .trollstore: return .green
         }
     }
 
-    var allowsInstall: Bool { self == .remote }
+    var allowsInstall: Bool { self == .remote || self == .trollstore }
 }
 
 /// Classify a pairing plist as remote (iOS 17.4+) or legacy lockdown.
@@ -1761,7 +1808,8 @@ private enum ActiveImporter: String, Identifiable {
             var types: [UTType] = []
             Self.appendUnique(UTType(filenameExtension: "ipa"), to: &types)
             Self.appendUnique(UTType("com.apple.itunes.ipa"), to: &types)
-            return types.isEmpty ? [.archive] : types
+            Self.appendUnique(.data, to: &types)
+            return types.isEmpty ? [.data] : types
         }
     }
 
@@ -2852,6 +2900,7 @@ struct ContentView: View {
         case .none: return "No Pairing File"
         case .lockdown: return "Lockdown Pairing Unsupported"
         case .remote: return "Remote Pairing Active"
+        case .trollstore: return "TrollStore Active"
         }
     }
 
@@ -2860,6 +2909,7 @@ struct ContentView: View {
         case .none: return "xmark.seal"
         case .lockdown: return "xmark.seal.fill"
         case .remote: return "checkmark.seal.fill"
+        case .trollstore: return "checkmark.seal.fill"
         }
     }
 
@@ -2868,6 +2918,7 @@ struct ContentView: View {
         case .none: return .secondary
         case .lockdown: return .red
         case .remote: return .green
+        case .trollstore: return .green
         }
     }
 
@@ -2884,7 +2935,9 @@ struct ContentView: View {
                         ToolbarItemGroup(placement: .topBarTrailing) {
                             HStack(spacing: 6) {
                                 pairingStatusButton
-                                vpnStatusButton
+                                if vm.pairingKind != .trollstore {
+                                    vpnStatusButton
+                                }
                             }
                         }
                     }
@@ -2900,7 +2953,9 @@ struct ContentView: View {
                         ToolbarItemGroup(placement: .navigationBarTrailing) {
                             HStack(spacing: 6) {
                                 pairingStatusButton
-                                vpnStatusButton
+                                if vm.pairingKind != .trollstore {
+                                    vpnStatusButton
+                                }
                             }
                         }
                     }
@@ -2952,7 +3007,9 @@ struct ContentView: View {
                         ToolbarItemGroup(placement: .topBarTrailing) {
                             HStack(spacing: 6) {
                                 appsPairingStatusButton
-                                appsVpnStatusButton
+                                if vm.pairingKind != .trollstore {
+                                    appsVpnStatusButton
+                                }
                             }
                         }
                     }
@@ -2974,7 +3031,9 @@ struct ContentView: View {
                         ToolbarItemGroup(placement: .navigationBarTrailing) {
                             HStack(spacing: 6) {
                                 appsPairingStatusButton
-                                appsVpnStatusButton
+                                if vm.pairingKind != .trollstore {
+                                    appsVpnStatusButton
+                                }
                             }
                         }
                     }
@@ -3555,32 +3614,39 @@ struct ContentView: View {
 
                     Spacer()
 
-                    if vm.hasPairingFile {
-                        Button(role: .destructive) {
-                            vm.removePairingFile()
-                        } label: {
-                            Image(systemName: "minus")
-                                .foregroundStyle(.red)
+                    if vm.pairingKind != .trollstore {
+                        if vm.hasPairingFile {
+                            Button(role: .destructive) {
+                                vm.removePairingFile()
+                            } label: {
+                                Image(systemName: "minus")
+                                    .foregroundStyle(.red)
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("Remove pairing file")
+                        } else {
+                            Button {
+                                vm.logEvent("Tap pairing (+) in Settings -> presenting sheet")
+                                activeImporter = .pairing
+                            } label: {
+                                Image(systemName: "plus")
+                                    .font(.body.weight(.semibold))
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("Add pairing file")
                         }
-                        .buttonStyle(.borderless)
-                        .accessibilityLabel("Remove pairing file")
-                    } else {
-                        Button {
-                            vm.logEvent("Tap pairing (+) in Settings -> presenting sheet")
-                            activeImporter = .pairing
-                        } label: {
-                            Image(systemName: "plus")
-                                .font(.body.weight(.semibold))
-                        }
-                        .buttonStyle(.borderless)
-                        .accessibilityLabel("Add pairing file")
                     }
                 }
             } header: {
                 Text("Pairing")
             } footer: {
-                Text("Currently only compatible with iOS 17.4+ for Remote Pairing")
+                if vm.pairingKind == .trollstore {
+                    Text("Installed via TrollStore / TrollStore Lite — pairing file and VPN tunnel are not required")
+                } else {
+                    Text("Currently only compatible with iOS 17.4+ for Remote Pairing")
+                }
             }
+            if vm.pairingKind != .trollstore {
             Section {
                 HStack(spacing: 10) {
                     Image(systemName: vm.vpnStatus.systemImage)
@@ -3617,6 +3683,7 @@ struct ContentView: View {
                 Text("VPN Tunnel")
             } footer: {
                 Text("LocalDevVPN or SideStore VPN must be active to communicate with the device")
+            }
             }
             Section {
                 HStack(spacing: 10) {
@@ -3708,6 +3775,7 @@ struct ContentView: View {
 
     private var pairingStatusButton: some View {
         Button {
+            guard vm.pairingKind != .trollstore else { return }
             vm.logEvent("Tap pairing -> presenting sheet")
             activeImporter = .pairing
         } label: {
@@ -3725,7 +3793,10 @@ struct ContentView: View {
             .clipShape(Capsule())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(vm.pairingKind.statusText). Tap to import pairing file.")
+        .disabled(vm.pairingKind == .trollstore)
+        .accessibilityLabel(vm.pairingKind == .trollstore
+            ? "TrollStore mode active."
+            : "\(vm.pairingKind.statusText). Tap to import pairing file.")
     }
 
     private var vpnStatusButton: some View {
@@ -3792,15 +3863,17 @@ struct ContentView: View {
     private var mainContent: some View {
         ScrollView {
             VStack(spacing: 20) {
-                Label(
-                    "Activate LocalDevVPN (or SideStore VPN) before installing",
-                    systemImage: "network"
-                )
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .padding(.horizontal)
-                .multilineTextAlignment(.leading)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                if vm.pairingKind != .trollstore {
+                    Label(
+                        "Activate LocalDevVPN (or SideStore VPN) before installing",
+                        systemImage: "network"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
 
                 Button {
                     vm.logEvent("Tap ipa -> presenting sheet")
@@ -4010,7 +4083,10 @@ final class InstallViewModel: ObservableObject {
     }
 
     init() {
-        if let url = Self.persistedPairingURL(), FileManager.default.fileExists(atPath: url.path) {
+        if TrollStoreEnvironment.isActive {
+            pairingKind = .trollstore
+            appendLog("Detected TrollStore / TrollStore Lite environment → pairing bypassed.")
+        } else if let url = Self.persistedPairingURL(), FileManager.default.fileExists(atPath: url.path) {
             pairingURL = url
             pairingKind = classifyPairingFile(at: url)
             appendLog("Loaded saved pairing file: \(url.path) → \(pairingKind.statusText)")
@@ -4163,7 +4239,7 @@ final class InstallViewModel: ObservableObject {
             }
         }
         pairingURL = nil
-        pairingKind = .none
+        pairingKind = TrollStoreEnvironment.isActive ? .trollstore : .none
         installAction = .install
         installedStatus = nil
         libraryInstalledStatuses.removeAll()
@@ -4201,7 +4277,7 @@ final class InstallViewModel: ObservableObject {
                     Task { @MainActor in self?.logEvent(msg) }
                 }
                 pairingURL = dest
-                pairingKind = classifyPairingFile(at: dest)
+                pairingKind = TrollStoreEnvironment.isActive ? .trollstore : classifyPairingFile(at: dest)
                 appendLog("Pairing file imported → \(pairingKind.statusText)")
                 refreshVpnStatus(reason: "pairing_import")
 
@@ -4234,7 +4310,12 @@ final class InstallViewModel: ObservableObject {
             hasActiveIpaSecurityScope = scoped
 
             guard Self.isReadableFile(at: src) else {
-                appendLog("Selected IPA is not readable; clearing selection: \(src.lastPathComponent)")
+                let fm = FileManager.default
+                let exists = fm.fileExists(atPath: src.path)
+                var isDir: ObjCBool = false
+                _ = fm.fileExists(atPath: src.path, isDirectory: &isDir)
+                let values = try? src.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey, .isUbiquitousItemKey])
+                appendLog("Selected IPA is not readable; clearing selection: \(src.lastPathComponent) (exists=\(exists) isDir=\(isDir.boolValue) scoped=\(scoped) ubiquitous=\(values?.isUbiquitousItem ?? false) downloadStatus=\(String(describing: values?.ubiquitousItemDownloadingStatus)) path=\(src.path))")
                 clearSelectedIpa()
                 return
             }
@@ -4624,11 +4705,13 @@ final class InstallViewModel: ObservableObject {
     }
 
     func refreshLibraryInstalledStatuses() {
-        guard pairingKind.allowsInstall, let pairingPath = pairingURL?.path else {
+        guard pairingKind.allowsInstall,
+              (pairingKind == .trollstore || pairingURL != nil) else {
             libraryCheckingIds.removeAll()
             libraryInstalledIds.removeAll()
             return
         }
+        let pairingPath = pairingURL?.path ?? ""
         let items = importedApps.filter {
             !$0.bundleIdentifier.isEmpty && $0.bundleIdentifier != "Unknown"
         }
@@ -4762,12 +4845,13 @@ final class InstallViewModel: ObservableObject {
 
     func refreshLibraryInstalledStatus(for item: LibraryAppItem) {
         guard pairingKind.allowsInstall,
-              let pairingPath = pairingURL?.path,
+              (pairingKind == .trollstore || pairingURL != nil),
               !item.bundleIdentifier.isEmpty,
               item.bundleIdentifier != "Unknown"
         else {
             return
         }
+        let pairingPath = pairingURL?.path ?? ""
 
         let itemId = item.id
         let bundleId = item.bundleIdentifier
@@ -4800,7 +4884,8 @@ final class InstallViewModel: ObservableObject {
         libraryImportError = nil
         libraryImportMessage = nil
 
-        guard pairingKind.allowsInstall, let pairing = pairingURL else {
+        guard pairingKind.allowsInstall,
+              (pairingKind == .trollstore || pairingURL != nil) else {
             let msg = "Cannot install \(item.appName): Remote Pairing is required."
             libraryImportError = msg
             appendLibraryInstallLog(msg)
@@ -4840,7 +4925,7 @@ final class InstallViewModel: ObservableObject {
         appendLibraryInstallLog(startLine)
         appendLog(startLine)
 
-        let pairingPath = pairing.path
+        let pairingPath = pairingURL?.path ?? ""
         let ipaPath = ipaFileURL.path
         let viewModel = self
 
@@ -5051,12 +5136,13 @@ final class InstallViewModel: ObservableObject {
         isInstalled = false
 
         guard pairingKind.allowsInstall,
-              let pairingPath = pairingURL?.path,
+              (pairingKind == .trollstore || pairingURL != nil),
               !metadata.bundleIdentifier.isEmpty,
               metadata.bundleIdentifier != "Unknown"
         else {
             return
         }
+        let pairingPath = pairingURL?.path ?? ""
 
         let targetURL = ipaURL
         let bundleId = metadata.bundleIdentifier
@@ -5098,7 +5184,9 @@ final class InstallViewModel: ObservableObject {
     }
 
     func install() async {
-        guard pairingKind.allowsInstall, let pairing = pairingURL, let ipa = ipaURL else {
+        guard pairingKind.allowsInstall,
+              (pairingKind == .trollstore || pairingURL != nil),
+              let ipa = ipaURL else {
             logEvent("Install guard failed: kind=\(pairingKind), pairing=\(pairingURL?.path ?? "nil"), ipa=\(ipaURL?.path ?? "nil")")
             return
         }
@@ -5114,7 +5202,7 @@ final class InstallViewModel: ObservableObject {
         progress = 0
         appendLog("Starting \(installAction.buttonTitle.lowercased())…")
 
-        let pairingPath = pairing.path
+        let pairingPath = pairingURL?.path ?? ""
         let ipaPath = ipa.path
         let viewModel = self
 
@@ -5175,14 +5263,21 @@ final class InstallViewModel: ObservableObject {
 
     nonisolated private static func isReadableFile(at url: URL) -> Bool {
         let fm = FileManager.default
-        guard fm.fileExists(atPath: url.path), fm.isReadableFile(atPath: url.path) else {
-            return false
+        var coordError: NSError?
+        var readable = false
+
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        coordinator.coordinate(readingItemAt: url, options: .withoutChanges, error: &coordError) { targetURL in
+            guard fm.fileExists(atPath: targetURL.path), fm.isReadableFile(atPath: targetURL.path) else {
+                return
+            }
+            if let handle = try? FileHandle(forReadingFrom: targetURL) {
+                try? handle.close()
+                readable = true
+            }
         }
-        if let handle = try? FileHandle(forReadingFrom: url) {
-            try? handle.close()
-            return true
-        }
-        return false
+
+        return coordError == nil && readable
     }
 
     nonisolated func enqueueLog(_ line: String) {
